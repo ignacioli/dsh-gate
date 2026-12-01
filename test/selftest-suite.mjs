@@ -616,6 +616,37 @@ wait "$child_pid"
       );
       held.release();
       assert.equal(existsSync(mismatchCfg.path), true, 'release() must not delete a lock with a different token');
+
+      // 5. owner.json write failure -> newly created lock directory must be rolled back and error thrown
+      const failWriteCfg = makeLockCfg('owner-write-fail.lock');
+      await assert.rejects(
+        () =>
+          acquireLock(failWriteCfg, {
+            writeOwner: () => {
+              const err = new Error('simulated owner.json write failure');
+              err.code = 'EACCES';
+              throw err;
+            },
+          }),
+        /simulated owner\.json write failure/,
+      );
+      assert.equal(existsSync(failWriteCfg.path), false, 'lock directory must be removed when owner.json write fails');
+
+      // 6. Daemon end-to-end lock acquisition error -> fails request with LOCK_ERROR and writes audit
+      const lockParent = path.dirname(lockPath);
+      rmSync(lockPath, { recursive: true, force: true });
+      mkdirSync(lockParent, { recursive: true });
+      chmodSync(lockParent, 0o555);
+      try {
+        const errRes = await runClient(['test', '--scope', 'locked'], { cwd: projectDir });
+        assert.equal(errRes.code, 70);
+        assert.match(errRes.stderr, /LOCK_ERROR/);
+        assert.equal(existsSync(lockPath), false, 'no lock directory should remain after LOCK_ERROR');
+        const errAudit = readAudit(key).at(-1);
+        assert.equal(errAudit.error, 'LOCK_ERROR');
+      } finally {
+        chmodSync(lockParent, 0o755);
+      }
     });
   } finally {
     await stopDaemon(daemon.proc);

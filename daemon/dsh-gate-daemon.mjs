@@ -326,16 +326,23 @@ async function runExecution(socket, request) {
 
   const lockAudit = [];
   let lockFailed = null;
+  let lockError = null;
 
   try {
     for (const lockConfig of uniqueLocks) {
-      const outcome = await acquireLock(lockConfig, {
-        meta: { key: KEY, id, op: request.op, scope, action, agent },
-        onWait: (lockPath, timeoutMs) => {
-          writeBoth(`dsh-gate: waiting for external lock ${lockPath} (timeout ${Math.round(timeoutMs / 1000)}s)\n`);
-        },
-        isAborted: () => shuttingDown,
-      });
+      let outcome;
+      try {
+        outcome = await acquireLock(lockConfig, {
+          meta: { key: KEY, id, op: request.op, scope, action, agent },
+          onWait: (lockPath, timeoutMs) => {
+            writeBoth(`dsh-gate: waiting for external lock ${lockPath} (timeout ${Math.round(timeoutMs / 1000)}s)\n`);
+          },
+          isAborted: () => shuttingDown,
+        });
+      } catch (error) {
+        lockError = { path: lockConfig.path, message: String(error?.message ?? error) };
+        break;
+      }
       if (!outcome.acquired) {
         lockFailed = outcome;
         break;
@@ -347,6 +354,37 @@ async function runExecution(socket, request) {
       }
       activeLockReleases.push(outcome.release);
       lockAudit.push({ path: outcome.path, waitedMs: outcome.waitedMs });
+    }
+
+    if (lockError) {
+      const msg = `failed to acquire external lock ${lockError.path}: ${lockError.message}`;
+      writeBoth(`dsh-gate: LOCK_ERROR: ${msg}\n`);
+      await new Promise((resolve) => logStream.end(resolve));
+      const durationMs = Date.now() - startedMs;
+      send(socket, { type: 'error', code: 'LOCK_ERROR', message: msg });
+      send(socket, {
+        type: 'exit',
+        code: EXIT_CODES.INTERNAL,
+        id,
+        durationMs,
+        log: logPath,
+        audit: AUDIT,
+      });
+      audit({
+        id,
+        op: request.op,
+        scope,
+        action,
+        only,
+        agent,
+        cwd: workspace,
+        exit: EXIT_CODES.INTERNAL,
+        error: 'LOCK_ERROR',
+        durationMs,
+        log: logPath,
+        lock: { path: lockError.path, error: lockError.message },
+      });
+      return;
     }
 
     if (lockFailed) {
