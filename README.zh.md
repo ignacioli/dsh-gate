@@ -1,71 +1,74 @@
 # dsh-gate
 
-中文 | [English](README.md)
+[English](README.md) | 中文
 
-> **非官方工具，与 DeepSeek 无关。** 本项目解决 DeepSeek Harness（dsh）的 macOS 沙箱与本地构建工具链之间的冲突，不属于 DeepSeek 产品线。
+面向 macOS 上受沙箱约束的 AI coding agent 的通用本地构建、测试与受控能力门禁。
+Agent 不再直接调用 `xcodebuild`、`gradlew` 或其他宿主工具链，也不需要放宽自身沙箱，而是统一调用 `dsh-gate`。沙箱外的项目级 daemon 仅执行用户持有的固定命令模板，通过内核级 Seatbelt 限制写入边界，并将每次执行与拒绝记录到 `audit.jsonl`。
 
-给被自身沙箱约束的编码 agent 提供的本地构建/测试门禁。agent 不直接调用 `xcodebuild` / `gradlew`，而是调用 `dsh-gate`；真实命令由沙箱外的 daemon 在写权限受限的 Seatbelt profile 下执行，并留下审计记录。
+> **非官方开源工具。** 最初用于解决 DeepSeek Harness（`dsh`）在 macOS 下的 Seatbelt 冲突，现已通用化以支持任意受沙箱约束的 coding agent（如 Antigravity `agy`、`dsh` 及后续接入的其他 agent）。与 DeepSeek 或 Google 无任何隶属关系。
 
 ## 为什么需要它
 
-dsh 在 macOS 上给每条 bash 命令套 Seatbelt：
+受沙箱约束的 coding agent 通常将写入限制在工作区内部（且常伴随断网或禁止嵌套沙箱），而本地原生工具链会与之冲突：
 
-```
-(allow default) (deny file-write*)
-可写：workspace 根、/tmp、os.tmpdir()、/dev/null
-```
+- **iOS / macOS（Xcode）**：Swift 宏插件会施加内层 `sandbox-exec`，在任何包含 `(deny file-write*)` 的外层沙箱下都会失败；模拟器测试需要 `/dev/ptmx` 与 `~/Library/Developer/CoreSimulator` 写权限。
+- **Android（Gradle）**：构建与单测需要受控 `JAVA_HOME`、Gradle/Android 缓存目录（`~/.gradle`、`~/.android` 或项目独立缓存）、子目录 `workdir`（如 `android/`）以及受白名单约束的 `--tests` 过滤，同时不应放权让 agent 随意修改宿主缓存或基线文件。
+- **后续更多受控宿主权限**：团队常希望 agent 能触发特定且可审计的本地操作（例如契约校验、golden 生成），并通过按能力隔离的最小 `writeRoots` 控制边界，而不是开放宽泛的 shell 逃逸口。
 
-该 profile 与 Xcode 工具链有两处结构性冲突（均已在本机复现）：
+## 核心能力（v0.2.0）
 
-| 冲突 | 现象 | 原因 |
-|---|---|---|
-| Swift 宏插件 | `build-for-testing` 必然失败：`sandbox-exec: sandbox_apply: Operation not permitted`，随后 `SwiftUIMacros.StateMacro ... malformed response` | Xcode 会给宏插件进程再套一层 Seatbelt。外层只要有 `deny file-write*`，内层 `sandbox_apply` 就会失败；补可写路径无效（实测 9 种 profile 变体）。 |
-| 测试执行 | `Pseudo Terminal Setup Error / Operation not permitted` | 测试需要 PTY（`/dev/ptmx`）和模拟器写入（`~/Library/Developer/CoreSimulator`），都在 dsh 可写集合之外。 |
-
-dsh 的配置只有三个旋钮（沙箱模式、工作区根、审批策略），可写集合写死在代码里；headless profile 没有审批应答器，按设计 fail-closed。无人值守时 agent 无法独立完成构建+测试。
-
-## 它做什么
-
-- agent 继续在自己的沙箱里编辑代码；
-- 构建/测试通过 `dsh-gate build|test` 交给「每个主 checkout 一个」的 daemon；
-- daemon 只运行 `~/.config/dsh-gate/<project-key>/config.json` 里的固定命令模板，并给每一步套一份只允许写 worktree、DerivedData、工具链缓存和 `/dev` 的 profile；
-- 配置与审计放在你的家目录，agent 没有写权限，因此改不了命令模板；
-- 自检 ≠ 验收：正式门禁仍由人或编排者在宿主用标准命令执行。
+- **通用 Agent 接口**：所有 coding agent 复用同一套 `dsh-gate` CLI（`build`、`test`、`run <action>`、`status`、`doctor`、`audit`），支持可配置本地 Unix socket（`transport.path` / `DSH_GATE_SOCKET`）与可选 `--agent <name>` 审计来源标识。
+- **配置位于 Agent 写权限之外**：命令模板、环境变量白名单、写路径白名单、日志与 `audit.jsonl` 均存于 `~/.config/dsh-gate/<project-key>/`，不在项目仓库内。
+- **最小权限能力模型**：每个 `build`、`test.<scope>` 与 `run <action>` 单元均可独立声明 `workdir`、受控 `env`（仅由占位符模板生成；审计只记 `envKeys`，绝不记值）、局部 `writeRoots`、`--only` 前缀/正则白名单，以及条件参数组（如 `["--tests", "{only}"]`）。
+- **可靠性保障**：可选外部 `mkdir` 原子锁协调（超时退出码 `73` / `LOCK_TIMEOUT`）、受 Seatbelt 约束的前置步骤（`preSteps`）、有限重跑（仅当同时命中日志模式且 0 条测试执行时触发，真实测试失败绝不重跑）以及每步独立进程组硬时限。
+- **自查而非正式验收**：`dsh-gate` 用于 agent 的确定性构建与测试自查；正式验收仍由宿主使用标准命令执行。交互式模拟器调试、UI 感知与预览交由各 agent 自带的设备工具完成。
 
 ## 安装
 
-前置：macOS + Xcode + Node.js 18+（git 2.31+）；被门禁的项目是 git 仓库。
+环境要求：macOS、Node.js 18+、git 2.31+，以及目标项目所需工具链（Xcode 和/或 Android SDK + JDK）。
 
 ```sh
 git clone <this-repo> dsh-gate
 cd dsh-gate
-./install.sh --root /path/to/project-checkout             # iOS（默认模板）
-./install.sh --root /path/to/project --template macos     # macOS App
-./install.sh --root /path/to/project --template android   # Android（Gradle）
-./install.sh --root /path/to/project --dry-run            # 只打印，不写文件
+./install.sh --root /path/to/project-checkout                   # iOS（默认模板）
+./install.sh --root /path/to/project --template android         # Android（自动探测 . 或 android/）
+./install.sh --root /path/to/project --template macos           # macOS 应用
+./install.sh --root /path/to/project --socket /tmp/gate-{key}.sock --dry-run
 ```
 
-安装会把运行文件复制到 `~/.local/share/dsh-gate`，并创建 `~/.local/bin/dsh-gate` 链接（`--prefix <dir>` 可同时改这两处）。`~/.local/bin` 在 `PATH` 里时，任何目录都能直接用 `dsh-gate`；源码 checkout 移动或删除也不影响已安装的工具。然后在项目目录里：
+`install.sh` 会将运行时复制到 `~/.local/share/dsh-gate` 并软链 `~/.local/bin/dsh-gate`（可用 `--prefix <dir>` 修改）。安装后在项目根目录或任意允许的 worktree 中使用：
 
 ```sh
 cd /path/to/project-checkout
 dsh-gate doctor
-dsh-gate build
-dsh-gate test --scope unit
+dsh-gate build --agent agy
+dsh-gate test --scope unit --only com.example.app.SampleTest
+dsh-gate run verify
 ```
 
-## 状态
+## 自测
 
-- 版本：**0.1.0**（首个版本）。
-- 平台：macOS；Node 18+；git 2.31+。
-- 模板：**iOS 已实测**（FineCoach，Xcode 27.1）——LaunchAgent 安装、`doctor` 7/7、冷构建 67s、增量 2s、528 个单元测试 + 198 个集成测试全绿。macOS 与 Android 模板已提供但未在真实项目上验证；按需调整 `schemes` / `steps` / `writeRoots`。
-- 规模：约 1.2k 行代码，只用 Node.js 标准库。
+在普通终端运行完整的隔离离线自测套件（无需真实 Xcode 或 Android 项目）：
+
+```sh
+./selftest.sh
+```
+
+或针对某个已安装的真实项目跑前台冒烟自检：
+
+```sh
+./selftest.sh --root /path/to/project-checkout
+```
+
+## 客户端支持状态
+
+| 客户端 | 当前状态 | 接入方式 |
+|---|---|---|
+| **agy（Antigravity CLI / App）** | 本轮重点支持（v0.2.0） | 仅对 `dsh-gate` 入口做命令前缀级始终允许（不放行底层 `xcodebuild`/`gradlew`）；可选 `DSH_GATE_AGENT=agy` 与自定义 `transport.path` |
+| **dsh（DeepSeek Harness）** | 已验证（保持兼容） | 直接调用；完全兼容 v0.1.0 配置文件 |
+| **Codex / Claude Code / Cursor / 其他** | 待实机验证 | 通用 CLI + 可配置 socket 传输 + `--agent` 审计标识已预留；各宿主沙箱实测待后续核实 |
 
 ## 文档
 
-- [DESIGN.md](DESIGN.md) / [DESIGN.zh.md](DESIGN.zh.md)：问题证据、架构、配置模型、权限模型、平台支持、取舍。
-- [MANUAL.md](MANUAL.md) / [MANUAL.zh.md](MANUAL.zh.md)：安装、使用、多项目、排障、安全边界、卸载。
-
-## 安全边界
-
-内核强制的写边界 + 每次运行留审计。读与网络不受限制。构建脚本和测试代码本身可执行任意命令，所以边界落在 Seatbelt profile 上，而不是命令白名单。单机单用户。详见 [MANUAL.zh.md](MANUAL.zh.md) 第 8 节。
+- [MANUAL.zh.md](MANUAL.zh.md) — 安装、v0.2.0 配置参考、Android/iOS 配置指南、客户端接入、完整案例、排障与安全边界。
+- [DESIGN.zh.md](DESIGN.zh.md) — 架构、最小权限能力模型、传输/锁/沙箱扩展接口、协议与失败模式。

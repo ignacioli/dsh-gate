@@ -2,90 +2,98 @@
 
 English | [中文](README.zh.md)
 
-> **Unofficial tool. Not affiliated with DeepSeek.** This project addresses a conflict between
-> the DeepSeek Harness (dsh) macOS sandbox and local build toolchains. It is not part of the
-> DeepSeek product line.
+A universal local build, test, and controlled-capability gate for sandboxed AI coding agents on macOS.
+Instead of invoking `xcodebuild`, `gradlew`, or other host toolchains directly—or weakening the agent's
+own sandbox—the agent calls `dsh-gate`. A per-project daemon outside the agent sandbox executes only
+user-owned command templates under a kernel-enforced Seatbelt write boundary and records every run and
+rejection in `audit.jsonl`.
 
-A local build/test gate for coding agents that are confined by their own sandbox. The agent does
-not invoke `xcodebuild` / `gradlew` directly; it invokes `dsh-gate`. A daemon outside the agent
-sandbox runs the real command under a write-restricted Seatbelt profile and records an audit trail.
+> **Unofficial open-source tool.** Originally created to resolve macOS Seatbelt conflicts for the
+> DeepSeek Harness (`dsh`), now generalized for any sandboxed coding agent (such as Antigravity `agy`,
+> `dsh`, and future agent clients). Not affiliated with DeepSeek or Google.
 
 ## Why it exists
 
-dsh wraps every bash command on macOS in a Seatbelt profile:
+Sandboxed coding agents typically restrict file writes to the workspace (and often disable network or
+nested sandboxes). Native build toolchains conflict with those restrictions:
 
-```
-(allow default) (deny file-write*)
-writable: workspace root, /tmp, os.tmpdir(), /dev/null
-```
+- **iOS / macOS (Xcode):** Swift macro plugins apply an inner `sandbox-exec` that fails under any
+  outer `(deny file-write*)` profile; simulator tests need `/dev/ptmx` and writes to
+  `~/Library/Developer/CoreSimulator`.
+- **Android (Gradle):** Builds and unit tests need controlled `JAVA_HOME`, Gradle/Android caches
+  (`~/.gradle`, `~/.android`, or custom cache roots), subproject `workdir` (e.g. `android/`), and
+  narrow `--tests` filters without granting the agent blanket access to modify host caches or baselines.
+- **Future controlled host actions:** Teams often want an agent to trigger specific, auditable local
+  tasks (e.g. contract verification, golden generation) with task-specific least-privilege `writeRoots`
+  instead of giving the agent broad shell escape hatches.
 
-That profile has two structural conflicts with the Xcode toolchain (both reproduced locally):
+## What it does (v0.2.0)
 
-| Conflict | Symptom | Cause |
-|---|---|---|
-| Swift macro plugins | `build-for-testing` always fails: `sandbox-exec: sandbox_apply: Operation not permitted` then `SwiftUIMacros.StateMacro ... malformed response` | Xcode applies a second Seatbelt sandbox around the macro plugin process. Any outer profile containing `deny file-write*` makes the inner `sandbox_apply` fail. Adding writable paths does not help (9 profile variants tested). |
-| Test execution | `Pseudo Terminal Setup Error / Operation not permitted` | Tests need a PTY (`/dev/ptmx`) and simulator writes under `~/Library/Developer/CoreSimulator`, outside dsh's writable set. |
-
-dsh exposes only three knobs (sandbox mode, workspace root, approval policy); the writable set is
-fixed in code, and the headless profile has no approval answerer (fail-closed by design). An
-unattended agent therefore cannot complete build+test on its own.
-
-## What it does
-
-- The agent keeps editing code under its own sandbox.
-- Build/test runs go through `dsh-gate build|test` to one daemon per primary checkout.
-- The daemon runs only the fixed command templates stored in
-  `~/.config/dsh-gate/<project-key>/config.json` and confines each step with a profile that allows
-  writes only to the worktree, DerivedData, toolchain caches, and `/dev`.
-- Config and audit live in your home directory, outside the agent's write authority, so the agent
-  cannot rewrite the command templates.
-- Self-check is not acceptance: the official gate is still run by a human (or the orchestrating
-  agent) on the host with standard commands.
+- **Universal agent interface:** Any coding agent invokes the same `dsh-gate` CLI (`build`, `test`,
+  `run <action>`, `status`, `doctor`, `audit`) over a configurable local Unix socket
+  (`transport.path` / `DSH_GATE_SOCKET`) with optional `--agent <name>` audit attribution.
+- **Config outside agent write authority:** Command templates, env allowlists, write roots, logs, and
+  `audit.jsonl` live in `~/.config/dsh-gate/<project-key>/`, outside the git checkout.
+- **Least-privilege capabilities:** Each `build`, `test.<scope>`, or `run <action>` unit can declare
+  its own `workdir`, controlled `env` (placeholder-resolved only; audit logs record `envKeys`, never
+  values), scoped `writeRoots`, `--only` prefix/regex allowlists, and conditional argv groups such as
+  `["--tests", "{only}"]`.
+- **Reliability controls:** Optional external `mkdir` atomic lock coordination (`LOCK_TIMEOUT`, exit
+  `73`), confined `preSteps`, bounded zero-test retries (only when both a log pattern and a 0-tests
+  pattern match; real test failures never retry), and per-step process-group timeouts.
+- **Self-check, not acceptance:** `dsh-gate` provides deterministic self-checks for agents; official
+  acceptance still runs on the host with standard commands. Interactive emulator/UI inspection belongs
+  to each agent's native device tools.
 
 ## Install
 
-Requirements: macOS + Xcode + Node.js 18+ (git 2.31+); the gated project must be a git checkout.
+Requirements: macOS, Node.js 18+, git 2.31+, and the target project toolchain (Xcode and/or Android SDK + JDK).
 
 ```sh
 git clone <this-repo> dsh-gate
 cd dsh-gate
-./install.sh --root /path/to/project-checkout             # iOS (default template)
-./install.sh --root /path/to/project --template macos     # macOS app
-./install.sh --root /path/to/project --template android   # Android (Gradle)
-./install.sh --root /path/to/project --dry-run            # print only, write nothing
+./install.sh --root /path/to/project-checkout                   # iOS (default template)
+./install.sh --root /path/to/project --template android         # Android (auto-detects . or android/)
+./install.sh --root /path/to/project --template macos           # macOS app
+./install.sh --root /path/to/project --socket /tmp/gate-{key}.sock --dry-run
 ```
 
-Install copies the runtime to `~/.local/share/dsh-gate` and links `~/.local/bin/dsh-gate`
-(`--prefix <dir>` changes both), so the command works from any directory once `~/.local/bin` is on
-`PATH`, and the source checkout can move. Then, from the project directory:
+`install.sh` copies the runtime to `~/.local/share/dsh-gate` and links `~/.local/bin/dsh-gate`
+(`--prefix <dir>` overrides both). Then, from the project checkout or any allowed worktree:
 
 ```sh
 cd /path/to/project-checkout
 dsh-gate doctor
-dsh-gate build
-dsh-gate test --scope unit
+dsh-gate build --agent agy
+dsh-gate test --scope unit --only com.example.app.SampleTest
+dsh-gate run verify
 ```
 
-## Status
+## Self-test
 
-- Version: **0.1.0** (first release).
-- Platform: macOS; Node 18+; git 2.31+.
-- Templates: **iOS verified** (FineCoach, Xcode 27.1) — LaunchAgent installed, `doctor` 7/7,
-  cold build 67s, incremental 2s, 528 unit + 198 integration tests green. The macOS and Android
-  templates are provided but not verified against a real project; adjust `schemes` / `steps` /
-  `writeRoots` as needed.
-- Size: about 1.2k lines of code, Node.js standard library only.
+Run the isolated offline test suite from a normal Terminal (no Xcode or Android project required):
+
+```sh
+./selftest.sh
+```
+
+Or run a live check against an installed project:
+
+```sh
+./selftest.sh --root /path/to/project-checkout
+```
+
+## Client support status
+
+| Client | Status | Integration approach |
+|---|---|---|
+| **agy (Antigravity CLI / App)** | Primary focus (v0.2.0) | Prefix-allow `dsh-gate` only (never raw `xcodebuild`/`gradlew`); optional `DSH_GATE_AGENT=agy` and custom `transport.path` |
+| **dsh (DeepSeek Harness)** | Verified (compatible) | Direct invocation; v0.1.0 configs remain fully supported |
+| **Codex / Claude Code / Cursor / others** | Pending verification | Universal CLI + configurable socket transport + `--agent` audit tag ready; host-specific sandbox verification TBD |
 
 ## Documentation
 
-- [DESIGN.md](DESIGN.md) — problem evidence, architecture, config model, permission model,
-  platform support, trade-offs.
-- [MANUAL.md](MANUAL.md) — install, usage, multiple projects, troubleshooting, security boundary,
-  uninstall.
-
-## Security boundary
-
-Kernel-enforced write boundary plus a per-run audit record. Reads and network are unrestricted.
-Build scripts and test code can execute arbitrary commands, so the boundary lives in the Seatbelt
-profile rather than in a command allowlist. Single user, single machine. See [MANUAL.md](MANUAL.md)
-section 8.
+- [MANUAL.md](MANUAL.md) — installation, v0.2.0 config schema, Android/iOS guides, client onboarding,
+  case study, troubleshooting, and security boundary.
+- [DESIGN.md](DESIGN.md) — architecture, capability & least-privilege model, transport/lock/sandbox
+  extension points, protocol, and failure modes.

@@ -1,24 +1,26 @@
 #!/bin/sh
-# Foreground self-test for one already-installed project.
+# Self-test for dsh-gate.
 #
-# Run from a normal Terminal (NOT from inside an agent sandbox: the daemon must
-# be free to apply its own Seatbelt profile around project commands).
+# Modes:
+#   ./selftest.sh [--suite]              Run the full isolated offline test suite (default when no --root is given)
+#   ./selftest.sh --root <project-dir>   Run foreground status/doctor/build/test/audit against an installed project
 #
-# Starts a daemon on this project's socket, runs status/doctor/build/test, prints
-# the audit tail, stops the daemon. If the LaunchAgent is already running it
-# holds the same socket; stop it first (launchctl bootout) or run the checks
-# through the installed daemon instead.
+# Note: run from a normal Terminal (not inside a nested agent Seatbelt sandbox)
+# so the daemon can apply its own Seatbelt profile around child processes.
 set -eu
 
 GATE_DIR=$(cd -P "$(dirname "$0")" && pwd)
 ROOT_ARG=
+MODE=auto
 while [ $# -gt 0 ]; do
   case "$1" in
-    --root) ROOT_ARG=$2; shift 2 ;;
-    --root=*) ROOT_ARG=${1#*=}; shift ;;
+    --suite) MODE=suite; shift ;;
+    --root) ROOT_ARG=$2; MODE=project; shift 2 ;;
+    --root=*) ROOT_ARG=${1#*=}; MODE=project; shift ;;
     -h|--help)
-      echo "用法: selftest.sh [--root <project-checkout>]"
-      echo "无 --root 时从当前目录的项目 checkout 推断；已有 daemon 在跑则直接复用它。"
+      echo "用法:"
+      echo "  selftest.sh [--suite]                 运行完整离线自测套件（无需真实 Xcode/Android 项目）"
+      echo "  selftest.sh --root <project-checkout> 对已安装的真实项目执行 status/doctor/build/test/audit"
       exit 0
       ;;
     *) echo "selftest: unknown option: $1" >&2; exit 64 ;;
@@ -26,34 +28,17 @@ while [ $# -gt 0 ]; do
 done
 
 NODE=${DSH_GATE_NODE:-$(command -v node 2>/dev/null || true)}
+[ -n "$NODE" ] || NODE=/opt/homebrew/bin/node
 if [ -z "$NODE" ] || [ ! -x "$NODE" ]; then
   echo "dsh-gate: node not found; set DSH_GATE_NODE" >&2
   exit 1
 fi
 
-TOOL_ROOT=$(git -C "$GATE_DIR" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
-if [ -n "$TOOL_ROOT" ]; then TOOL_ROOT=$(dirname "$TOOL_ROOT"); else TOOL_ROOT=$GATE_DIR; fi
-STANDALONE=no
-if [ "$(cd "$GATE_DIR" && pwd -P)" = "$(cd "$TOOL_ROOT" && pwd -P)" ]; then STANDALONE=yes; fi
-
-CWD_ROOT=
-CWD_COMMON=$(git -C "$PWD" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
-if [ -n "$CWD_COMMON" ]; then CWD_ROOT=$(dirname "$CWD_COMMON"); fi
-
-ROOT=
-if [ -n "$ROOT_ARG" ]; then
-  ROOT=$ROOT_ARG
-elif [ -n "$CWD_ROOT" ] && { [ "$CWD_ROOT" != "$TOOL_ROOT" ] || [ "$STANDALONE" = no ]; }; then
-  ROOT=$CWD_ROOT
+if [ "$MODE" = suite ] || { [ "$MODE" = auto ] && [ -z "$ROOT_ARG" ]; }; then
+  exec "$NODE" "$GATE_DIR/test/selftest-suite.mjs"
 fi
-if [ -z "$ROOT" ] || [ ! -d "$ROOT" ]; then
-  echo "dsh-gate: choose the project to test:" >&2
-  echo "  cd <project-checkout> && $GATE_DIR/selftest.sh" >&2
-  echo "  or: $GATE_DIR/selftest.sh --root <project-checkout>" >&2
-  exit 1
-fi
-ROOT=$(cd "$ROOT" && pwd -P)
 
+ROOT=$(cd "$ROOT_ARG" && pwd -P)
 DAEMON_PID=
 DAEMON_LOG=
 cleanup() {

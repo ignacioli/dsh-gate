@@ -21,8 +21,10 @@ usage() {
   cat <<'EOF'
 用法: install.sh [options]
   --template <ios|macos|android|<file.json>>  命令模板（默认 ios）
-  --project <path/to.xcodeproj>               Xcode 项目路径（macOS 模板可自动探测根目录）
+  --project <path/to.xcodeproj>               Xcode 项目路径（ios/macos 模板自动探测根目录与 ios/）
+  --workdir <rel/dir>                         相对项目根目录的默认工作目录（android 模板自动探测 . 或 android/）
   --destination <xcodebuild 目标>             默认自动选一个 iPhone 模拟器（iOS 模板）
+  --socket <path>                             自定义本地 unix socket 路径（写入 config.transport.path）
   --root <project-checkout>                   被门禁的项目 checkout（从项目目录运行时自动推断）
   --prefix <dir>                              安装前缀（默认 ~/.local）：程序复制到 <dir>/share/dsh-gate，命令链接到 <dir>/bin/dsh-gate
   --force                                     覆盖已存在的 config.json
@@ -33,7 +35,9 @@ EOF
 
 TEMPLATE=ios
 PROJECT=
+WORKDIR=
 DESTINATION=
+SOCKET_PATH=
 ROOT_ARG=
 FORCE=no
 DRY_RUN=no
@@ -45,8 +49,12 @@ while [ $# -gt 0 ]; do
     --template=*) TEMPLATE=${1#*=}; shift ;;
     --project) PROJECT=$2; shift 2 ;;
     --project=*) PROJECT=${1#*=}; shift ;;
+    --workdir) WORKDIR=$2; shift 2 ;;
+    --workdir=*) WORKDIR=${1#*=}; shift ;;
     --destination) DESTINATION=$2; shift 2 ;;
     --destination=*) DESTINATION=${1#*=}; shift ;;
+    --socket) SOCKET_PATH=$2; shift 2 ;;
+    --socket=*) SOCKET_PATH=${1#*=}; shift ;;
     --root) ROOT_ARG=$2; shift 2 ;;
     --root=*) ROOT_ARG=${1#*=}; shift ;;
     --prefix) PREFIX=$2; shift 2 ;;
@@ -101,7 +109,8 @@ case "$PREFIX" in
 esac
 INSTALL_DIR="$PREFIX/share/dsh-gate"
 BIN_DIR="$PREFIX/bin"
-PROJECT_DIR="$HOME/.config/dsh-gate/$KEY"
+CONFIG_BASE=${DSH_GATE_CONFIG_HOME:-$HOME/.config/dsh-gate}
+PROJECT_DIR="$CONFIG_BASE/$KEY"
 CONFIG="$PROJECT_DIR/config.json"
 LABEL="$LABEL_PREFIX.$KEY"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
@@ -117,12 +126,12 @@ fi
 
 if [ -z "$PROJECT" ]; then
   case "$TEMPLATE" in
-    ios)
-      if [ -d "$ROOT/ios/FineCoach.xcodeproj" ]; then PROJECT=ios/FineCoach.xcodeproj; fi
-      ;;
-    macos)
-      for candidate in "$ROOT"/*.xcodeproj; do
-        if [ -d "$candidate" ]; then PROJECT=$(basename "$candidate"); break; fi
+    ios|macos)
+      for candidate in "$ROOT"/*.xcodeproj "$ROOT"/ios/*.xcodeproj; do
+        if [ -d "$candidate" ]; then
+          PROJECT=${candidate#"$ROOT"/}
+          break
+        fi
       done
       ;;
   esac
@@ -130,6 +139,18 @@ fi
 if grep -q '@PROJECT@' "$TEMPLATE_FILE" && [ -z "$PROJECT" ]; then
   echo "install: this template needs --project <path/to.xcodeproj>" >&2
   exit 1
+fi
+
+if [ -z "$WORKDIR" ]; then
+  case "$TEMPLATE" in
+    android)
+      if [ -f "$ROOT/gradlew" ]; then WORKDIR=.
+      elif [ -f "$ROOT/android/gradlew" ]; then WORKDIR=android
+      else WORKDIR=.
+      fi
+      ;;
+    *) WORKDIR=. ;;
+  esac
 fi
 
 if grep -q '@DESTINATION@' "$TEMPLATE_FILE" && [ -z "$DESTINATION" ]; then
@@ -144,7 +165,21 @@ if grep -q '@DESTINATION@' "$TEMPLATE_FILE" && [ -z "$DESTINATION" ]; then
 fi
 
 render_config() {
-  sed -e "s|@ROOT@|$ROOT|g" -e "s|@PROJECT@|$PROJECT|g" -e "s|@DESTINATION@|$DESTINATION|g" "$TEMPLATE_FILE"
+  "$NODE" -e '
+    const fs = require("node:fs");
+    const [templateFile, root, project, workdir, destination, socketPath] = process.argv.slice(1);
+    let raw = fs.readFileSync(templateFile, "utf8");
+    raw = raw
+      .replaceAll("@ROOT@", root)
+      .replaceAll("@PROJECT@", project)
+      .replaceAll("@WORKDIR@", workdir)
+      .replaceAll("@DESTINATION@", destination);
+    const parsed = JSON.parse(raw);
+    if (socketPath) {
+      parsed.transport = { type: "unix", path: socketPath };
+    }
+    process.stdout.write(JSON.stringify(parsed, null, 2) + "\n");
+  ' "$TEMPLATE_FILE" "$ROOT" "$PROJECT" "$WORKDIR" "$DESTINATION" "$SOCKET_PATH"
 }
 
 render_plist() {
@@ -168,7 +203,7 @@ install_runtime() {
   rm -rf "$staging"
   mkdir -p "$staging"
   for part in bin client daemon lib; do cp -R "$GATE_DIR/$part" "$staging/$part"; done
-  for doc in README.md README.zh.md MANUAL.md MANUAL.zh.md; do
+  for doc in README.md README.zh.md MANUAL.md MANUAL.zh.md DESIGN.md DESIGN.zh.md; do
     if [ -f "$GATE_DIR/$doc" ]; then cp "$GATE_DIR/$doc" "$staging/$doc"; fi
   done
   rm -rf "$INSTALL_DIR"

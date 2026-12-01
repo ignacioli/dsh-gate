@@ -2,196 +2,243 @@
 
 English | [中文](MANUAL.zh.md)
 
-> **Unofficial tool. Not affiliated with DeepSeek.** It addresses a conflict between the
-> DeepSeek Harness (dsh) sandbox and macOS build toolchains.
+> **Unofficial open-source tool.** Universal local build, test, and controlled-capability gate for
+> sandboxed AI coding agents on macOS.
 > Design details: [DESIGN.md](DESIGN.md).
 
 ## 1. What it is
 
-One user-level background process per project (a LaunchAgent) plus the `dsh-gate` command:
+One user-level background daemon per primary git checkout (managed as a macOS LaunchAgent) plus the
+`dsh-gate` CLI:
 
-```
-dsh-gate build                      run the project's configured build steps in the daemon sandbox
-dsh-gate test [--scope S] [--only F]  run the configured test steps
-dsh-gate status                     show this project's daemon state and config
-dsh-gate doctor                     self-check: config, commands, write boundary, simulator
-dsh-gate audit [--lines N]          show the audit trail
+```sh
+dsh-gate build [--agent A]                  run the project's configured build steps
+dsh-gate test [--scope S] [--only F]        run configured test scopes
+dsh-gate run <action> [--only F]            run a configured least-privilege capability action
+dsh-gate status                             show daemon state, scopes, actions, and transport
+dsh-gate doctor [--json]                    verify config, workdirs, env, commands, Seatbelt, toolchains
+dsh-gate audit [--lines N] [--json]         inspect recent audit entries
 ```
 
-A sandboxed agent no longer calls `xcodebuild` / `gradlew` directly; it calls `dsh-gate`. The daemon
-runs the real command outside the agent sandbox under a write-restricted Seatbelt profile. **The
-daemon only runs the fixed commands from the config file; the agent cannot make it execute arbitrary
-commands and cannot edit that config.**
+A sandboxed agent does not call `xcodebuild` or `gradlew` directly; it calls `dsh-gate`. The daemon
+runs only the user-owned command templates under `~/.config/dsh-gate/<key>/config.json` with a
+kernel-enforced Seatbelt write boundary. **The agent cannot supply arbitrary argv, inject arbitrary
+environment variables, or edit the config file.**
 
 ## 2. Prerequisites
 
-- macOS with Xcode (and command line tools)
+- macOS with `/usr/bin/sandbox-exec`
 - Node.js 18+ (`brew install node`)
-- The tool checkout (recommended: a separate repository; a `.dsh/gate/` copy inside the gated
-  project also works for validation)
 - git 2.31+ (the client uses `git rev-parse --path-format=absolute --git-common-dir`)
+- Project toolchains as needed (Xcode for iOS/macOS; JDK + Android SDK for Android)
 
 ## 3. Install (once per project, run by a human)
 
-> Warning: run this from a normal Terminal, not from inside an agent sandbox. The daemon must be
-> able to apply its own Seatbelt profile around project commands.
-
-When the tool lives in its own repository, point `--root` at the gated project checkout (recommended):
+> Run `install.sh` from a normal Terminal, not from inside an agent sandbox.
 
 ```sh
 cd <dsh-gate-checkout>
-./install.sh --root /path/to/project-checkout            # iOS (auto-detects the project and simulator)
-./install.sh --root /path/to/project --dry-run           # print root/key/rendered config and plist only
-./install.sh --root /path/to/project --template macos    # macOS app (auto-detects *.xcodeproj)
-./install.sh --root /path/to/project --template android  # Android (Gradle template; adapt steps)
+./install.sh --root /path/to/project-checkout                   # iOS (auto-detects .xcodeproj & simulator)
+./install.sh --root /path/to/project --template android         # Android (auto-detects . or android/)
+./install.sh --root /path/to/project --template macos           # macOS app
+./install.sh --root /path/to/project --workdir android --socket /tmp/dsh-gate-{key}.sock --dry-run
 ```
 
-You can also `cd` into the project checkout and call `install.sh` without `--root` (the current
-project is inferred):
+`install.sh` options:
 
-```sh
-cd /path/to/project-checkout
-<dsh-gate-checkout>/install.sh
+- `--template <ios|macos|android|<file.json>>`: built-in template or custom JSON file.
+- `--project <path/to.xcodeproj>`: Xcode project path relative to root.
+- `--workdir <rel/dir>`: default relative working directory (auto-detects `.` or `android/` for Android).
+- `--destination <dest>`: explicit `xcodebuild` destination.
+- `--socket <path>`: writes `transport: { type: "unix", path }` into `config.json`.
+- `--prefix <dir>`: runtime install prefix (default `~/.local`).
+- `--force`: overwrite an existing `config.json`.
+- `--dry-run`: print rendered config and plist without writing files.
+- `--no-launchctl`: write config, runtime, and plist without loading LaunchAgent.
+
+### 3.1 Why config lives outside the repository
+
+Command templates, env templates, write roots, logs, and `audit.jsonl` live in
+`~/.config/dsh-gate/<key>/` (overridable via `DSH_GATE_CONFIG_HOME` for isolated testing). Sandboxed
+agents can edit repository files, so keeping templates inside the repository would allow the agent
+to rewrite what the daemon executes. The in-repo `templates/` are read only at install time.
+
+## 4. Configuration model (v0.2.0, backward-compatible with v0.1.0)
+
+Each capability (`steps.build`, each key under `steps.test`, and each key under `steps.actions`) may
+be either a legacy v0.1.0 step array or a v0.2.0 capability object:
+
+```jsonc
+{
+  "version": 2,
+  "root": "/abs/primary/checkout",
+  "workdir": "android",
+  "derivedDataRoot": "/tmp/dsh-gate",
+  "allowedCwdRoots": [".", ".worktrees", ".agents/worktrees"],
+  "writeRoots": ["~/.gradle", "~/.android", "~/Library/Android", "~/Library/Caches"],
+  "transport": { "type": "unix", "path": "~/.config/dsh-gate/{key}/run/gate.sock" },
+  "lock": { "type": "mkdir", "path": "{root}/.locks/host.lock", "timeoutMs": 2400000, "pollMs": 500 },
+  "env": {
+    "JAVA_HOME": "/Library/Java/JavaVirtualMachines/temurin-21.jdk/Contents/Home",
+    "GRADLE_USER_HOME": "{home}/.cache/project-android/gradle"
+  },
+  "steps": {
+    "build": {
+      "steps": [
+        { "label": "assembleDebug", "argv": ["{workdir}/gradlew", "assembleDebug", "--console=plain", "--no-daemon"], "timeoutMs": 1200000 }
+      ]
+    },
+    "test": {
+      "unit": {
+        "only": { "prefixes": ["com.example.app."], "pattern": "^com\\.example\\.app\\.[A-Za-z0-9_.$]+$" },
+        "preSteps": [
+          { "label": "prepare", "argv": ["/bin/echo", "preparing"], "timeoutMs": 30000 }
+        ],
+        "steps": [
+          { "label": "testDebugUnitTest", "argv": ["{workdir}/gradlew", "testDebugUnitTest", "--console=plain", "--no-daemon", ["--tests", "{only}"]], "timeoutMs": 1200000 }
+        ],
+        "retry": {
+          "maxRetries": 1,
+          "matchLog": "hung before establishing connection",
+          "zeroTestsPattern": "Executed 0 tests|0 tests completed",
+          "delayMs": 1000
+        }
+      }
+    },
+    "actions": {
+      "verify": {
+        "writeRoots": ["{workspace}/build-reports"],
+        "steps": [
+          { "label": "verify", "argv": ["{workdir}/gradlew", "check", "--offline", "--console=plain", "--no-daemon"], "timeoutMs": 1200000 }
+        ]
+      }
+    }
+  },
+  "timeoutsMs": { "build": 1200000, "test": 1800000, "run": 1800000 },
+  "testStopOnFirstFailure": false
+}
 ```
 
-Install does the following:
+### Key fields
 
-1. Determines the project's primary checkout (`--root` or the current directory) and derives the
-   project key (for example `finecoach-2a67619b`);
-2. Renders `~/.config/dsh-gate/<key>/config.json` (kept if it already exists; `--force` overwrites);
-3. Writes and loads the LaunchAgent `~/Library/LaunchAgents/com.dsh-gate.<key>.plist`;
-4. Copies the runtime (`bin/`, `client/`, `daemon/`, `lib/`) to `<prefix>/share/dsh-gate` and links
-   `<prefix>/bin/dsh-gate` to it (default prefix `~/.local`; `--prefix <dir>` changes it). The
-   LaunchAgent runs the installed daemon, so the source checkout can move afterwards;
-5. Prints the state and the next step.
+| Field | Scope | Behavior |
+|---|---|---|
+| `workdir` | top / capability / step | Relative directory inside `{workspace}`. Absolute paths or `..` escapes are rejected (`CONFIG_INVALID`). |
+| `env` | top / capability / step | Controlled env map (`[A-Z_][A-Z0-9_]*` -> template string). Resolved via placeholders only; clients cannot inject env vars. **Audit records `envKeys` only, never values.** |
+| `writeRoots` | top / capability / step | Extra Seatbelt writable subpaths. Capability/step `writeRoots` let a specific `run <action>` write a narrow path without granting it to `build`/`test`. |
+| `argv` conditional groups | step | An array entry like `["--tests", "{only}"]` is dropped as a whole when `--only` is omitted and expanded to two argv items when `--only` is passed. |
+| `only` | top / capability | Optional `--only` policy: `{ allowed, prefixes, pattern }`. Leading `-` and `..` are always rejected (`ONLY_INVALID`); policy mismatches return `ONLY_NOT_ALLOWED`. |
+| `preSteps` | capability | Fixed argv steps run before `steps`, under the same Seatbelt profile and per-step timeout. |
+| `retry` | capability | Bounded retry (`maxRetries <= 5`). Requires **both** `matchLog` and `zeroTestsPattern` so real test failures never retry. |
+| `lock` | top / capability | Optional `mkdir` atomic lock (`false` disables per-capability). Waiting past `timeoutMs` exits `73` (`LOCK_TIMEOUT`) and writes an audit entry. |
+| `timeoutMs` | step / capability / `timeoutsMs` | Hard per-step timeout. Kills the entire process group (`SIGTERM`, then `SIGKILL` after 5s) and records `timedOut: true`. |
+| `transport` | top | Local transport config (`{ type: "unix", path }`). Supports `{key}`, `{projectDir}`, `{runDir}`, `{home}`, `{tmp}`. |
 
-`--no-launchctl` writes the config and plist without loading the LaunchAgent (for validation or
-testing).
+Placeholders: `{workspace}`, `{workdir}`, `{root}`, `{home}`, `{tmp}`, `{project}`, `{derivedData}`,
+`{destination}`, `{scheme:<name>}`, `{only}`.
 
-### 3.1 Why the config is not in the repository
+## 5. Client onboarding
 
-Command templates, audit, and logs live in `~/.config/dsh-gate/<key>/`. The agent can write the
-repository (workspace-write) but not the home directory. Keeping command templates in the repository
-would let the agent rewrite them and make the daemon execute arbitrary commands. The in-repo
-`templates/` are read only at install time.
+Security invariant across all clients: **allow only the `dsh-gate` entrypoint**, never raw
+`xcodebuild`, `gradlew`, or host lock overrides. The daemon's Seatbelt boundary, immutable config in
+`~/.config/dsh-gate/`, and `audit.jsonl` remain the enforcement layer.
 
-### 3.2 Config file (user-owned; edit directly)
+### 5.1 Antigravity (`agy` CLI / App) — primary target
 
-| Field | Meaning |
+- **Sandbox posture:** Runs commands in a restricted sandbox (no network by default, restricted
+  writes outside workspace).
+- **Recommended setup:**
+  1. Install and verify the project daemon from a normal Terminal (`./install.sh --root ...` and
+     `dsh-gate doctor`).
+  2. In Antigravity, grant command-prefix approval for `dsh-gate` (do **not** approve `xcodebuild`
+     or `gradlew` directly).
+  3. Optionally pass `--agent agy` (or export `DSH_GATE_AGENT=agy`) so `audit.jsonl` tags runs with
+     `"agent": "agy"`.
+  4. If a stricter sandbox profile cannot reach `~/.config/dsh-gate/<key>/run/gate.sock`, configure
+     `transport.path` in `config.json` to an accessible local socket path (for example
+     `/tmp/dsh-gate-{key}.sock`) and set `DSH_GATE_SOCKET` (or `--socket`) on the client.
+- **Role boundary:** Use `dsh-gate` for deterministic builds, unit tests, and approved actions; use
+  Antigravity's native Android tools (`android layout`, `android screen`, `adb`, Device Hub, Compose
+  Preview) for interactive emulator debugging and UI inspection.
+
+### 5.2 DeepSeek Harness (`dsh`) — verified
+
+- **Sandbox posture:** `(allow default) (deny file-write*)`; can connect directly to the Unix socket.
+- **Setup:** Invoke `dsh-gate build` / `dsh-gate test` directly (optionally with `--agent dsh`).
+  Existing v0.1.0 configs work unchanged.
+
+### 5.3 Codex, Claude Code, Cursor, and future agents — generic interface ready (verification TBD)
+
+- **Status:** Not yet verified end-to-end in this release.
+- **How to onboard when testing a new agent:**
+  1. Check whether the agent's sandbox can connect to the default Unix socket.
+  2. If `~/.config/dsh-gate` is blocked by the agent's sandbox, move the socket via
+     `config.transport.path` (e.g. `/tmp/dsh-gate-{key}.sock`) and pass `DSH_GATE_SOCKET` or
+     `--socket`.
+  3. Set `DSH_GATE_AGENT=<client-name>` for audit attribution.
+  4. Verify with `dsh-gate status`, `dsh-gate doctor`, one `build`, and one filtered `test --only`,
+     and confirm the entries appear in `audit.jsonl`.
+
+## 6. Case study: Multi-platform mobile monorepo (example config)
+
+The following anonymized example shows how a real iOS + Android project (such as FineCoach, using
+placeholder paths and fictional identifiers) configures `~/.config/dsh-gate/<key>/config.json`
+without putting any project-specific values into `dsh-gate` itself:
+
+- **Shared external lock:** `lock.path` points to `{root}/.handoff/locks/host.lock` (`timeoutMs: 2400000`,
+  40 minutes) so agent self-checks serialize cleanly with host acceptance scripts.
+- **iOS test scope:**
+  - Pins `destination` to a dedicated CI/test simulator UDID (never a developer's daily simulator).
+  - Uses `preSteps` to uninstall the host app, reboot the simulator, and warm up Preferences.
+  - Uses `retry` (`maxRetries: 1`, `matchLog: "hung before establishing connection"`,
+    `zeroTestsPattern: "Executed 0 tests"`) so transient simulator boot hangs retry once while real
+    test failures fail immediately.
+  - Uses a dedicated `actions.golden` capability that grants `TEST_RUNNER_GOLDEN_OUT={workspace}/shared/contracts`
+    and `-only-testing:AppTests/InteropGoldenGeneratorTests` without exposing that env var to normal
+    build/test runs.
+- **Android scopes:**
+  - Sets `workdir: "android"`, pins `JAVA_HOME` (JDK 21), and routes `GRADLE_USER_HOME` /
+    `ANDROID_USER_HOME` to `~/.cache/example-android/...` (matching `writeRoots`).
+  - Passes `--offline` and `-Pkotlin.compiler.execution.strategy=in-process`.
+  - Constrains `--only` with `prefixes: ["com.example.app."]` and conditional `["--tests", "{only}"]`.
+  - Exposes only verification / conformance scopes or actions; **never** defines a scope/action that
+    records or mutates approved baselines.
+
+## 7. Exit codes & troubleshooting
+
+| Exit code | Meaning |
 |---|---|
-| `root` | absolute primary checkout path; must match the daemon root |
-| `project` | relative Xcode project path (`{project}`) |
-| `schemes` | named schemes (`{scheme:name}`) |
-| `destination` | xcodebuild destination (`{destination}`); may be omitted for Android |
-| `derivedDataRoot` | per-worktree hashed subdirectory; default `/tmp/dsh-gate` |
-| `allowedCwdRoots` | checkouts allowed to send requests (relative to `root` or absolute) |
-| `writeRoots` | extra writable paths for child processes (toolchain caches, simulators) |
-| `steps.build` | array of build steps |
-| `steps.test.<scope>` | test steps; each key is a `--scope` value |
-| `timeoutsMs` | build / test timeouts |
-| `testStopOnFirstFailure` | stop after the first failing scope |
+| `0` | Success (or mirrored command exit code `0`) |
+| `2` | Request rejected (`CONFIG_*`, `CWD_NOT_ALLOWED`, `SCOPE_INVALID`, `ACTION_INVALID`, `ONLY_INVALID`, `ONLY_NOT_ALLOWED`, `ONLY_UNSUPPORTED`, `WORKDIR_MISSING`) |
+| `64` | CLI usage error |
+| `68` | Not inside a git checkout |
+| `69` | Daemon unreachable (socket missing or refused) |
+| `70` | Internal daemon error / unexpected disconnect |
+| `73` | External lock timed out (`LOCK_TIMEOUT`) |
+| `75` | Daemon busy with another request (`BUSY`) |
 
-Placeholders: `{workspace}`, `{root}`, `{project}`, `{derivedData}`, `{destination}`,
-`{scheme:name}`, `{only}`. An argv element containing `{only}` is dropped entirely when no filter is
-given.
+Common fixes:
 
-## 4. First checks
-
-```sh
-dsh-gate doctor        # config, root, command executability, write boundary, simulator
-dsh-gate build
-dsh-gate test --scope unit
-```
-
-`dsh-gate test` starts the simulator for iOS; the macOS template does not need one.
-
-## 5. Daily usage (agent side)
-
-```sh
-cd <repository or any worktree>
-dsh-gate build
-dsh-gate test --scope unit
-dsh-gate test --scope integration
-dsh-gate test --scope unit --only FineCoachTests/NumberFormatScanTests
-```
-
-Rules:
-
-- The cwd must be the primary checkout or an allowed worktree, otherwise `CWD_NOT_ALLOWED` (exit 2).
-  The client finds the primary checkout through git, so it works from any worktree.
-- Exit codes mirror the build command; daemon unreachable is 69; rejected request is 2; busy is 75.
-- Full output is under `~/.config/dsh-gate/<key>/logs/`; the audit trail is `.../audit.jsonl`.
-- A daemon runs one request at a time (`BUSY` is intentional).
-
-### 5.1 Snippet for the agent prompt
-
-```markdown
-## Verification
-- Run lint locally (it is unaffected by the sandbox).
-- Use dsh-gate for build/test instead of running xcodebuild/gradlew directly:
-  - `dsh-gate build`
-  - `dsh-gate test --scope unit` / `--scope integration`
-  - while iterating, add `--only <scheme>/<Class>` to run a single class
-- Exit codes match the build command; the full log path is printed at the end of the command.
-- dsh-gate is a self-check, not the acceptance gate; acceptance is run on the host with standard
-  commands.
-- Never add `-disable-sandbox` to any official gate command.
-```
-
-## 6. Multiple projects
-
-One instance per project: separate `~/.config/dsh-gate/<key>/`, separate LaunchAgent
-(`com.dsh-gate.<key>`), separate socket and audit. Projects cannot see or operate on each other.
-
-All projects share one installed runtime and one `dsh-gate` command; installing for another
-project (or upgrading) replaces the runtime for every project. Uninstalling removes the runtime
-only when no other project's LaunchAgent remains.
-
-## 7. Troubleshooting
-
-| Symptom | Cause / fix |
-|---|---|
-| `cannot reach the daemon ... ENOENT` | not installed or not running: `./install.sh` or `launchctl kickstart -k gui/$(id -u)/com.dsh-gate.<key>` |
-| exit 69 | same as above: the client cannot find the socket |
-| exit 68 `not inside a git checkout` | the cwd is not in any git repository; `cd` back into the project or a worktree |
-| `CWD_NOT_ALLOWED` | the directory belongs to the repository but is not under an `allowedCwdRoots` entry |
-| `CONFIG_MISSING` | not installed yet, or `~/.config/dsh-gate/<key>/config.json` was deleted |
-| `CONFIG_ROOT_MISMATCH` | the config root and the daemon root differ (reinstall or fix the config) |
-| `SCOPE_INVALID` | `--scope` is not a `steps.test` key (or `all`) |
-| `ONLY_INVALID` / `ONLY_UNSUPPORTED` | the filter is invalid, or the template has no `{only}` placeholder |
-| `BUSY` | wait for the current request (single slot) |
-| `sandbox-exec: ... Operation not permitted` at a new path | the toolchain moved after an upgrade; add the path to `writeRoots` and restart the daemon |
-| `sandbox-exec: sandbox_apply: Operation not permitted` | the Xcode template lost `OTHER_SWIFT_FLAGS=-disable-sandbox` |
-| Tests hang or time out | narrow with `--only`, or raise `timeoutsMs` |
-| Build is unexpectedly slow (minutes) | the LaunchAgent plist sets `ProcessType=Background`, which the system throttles; use the default Standard and restart |
-| Android build cannot find the SDK | add the SDK path to `writeRoots`; instrumentation needs an emulator or device |
+- `cannot reach the daemon`: check LaunchAgent (`launchctl print gui/$(id -u)/com.dsh-gate.<key>`) or
+  verify `DSH_GATE_SOCKET` matches `config.transport.path`.
+- `sandbox-exec: ... Operation not permitted`: add the missing toolchain cache directory to
+  `writeRoots` (preferably at the narrowest capability level) and reload the daemon.
+- `java-home` FAIL in `doctor`: fix `env.JAVA_HOME` in `config.json`.
+- `LOCK_TIMEOUT` (exit 73): another host gate or build currently holds the external lock; wait and retry.
 
 ## 8. Security notes
 
-**Kernel-enforced:** child processes may write only the worktree, DerivedData, `/tmp`, the system
-temp directory, `~/Library/{Developer,Logs,Caches}`, `/dev`, and the paths listed in `writeRoots`.
-Writes to `~/.ssh`, `~/.dsh`, other repositories, and system directories are denied. Every run and
-every rejection is audited.
-
-**Outside the boundary:** reads and network are unrestricted; build scripts and test code can
-execute arbitrary commands, so the boundary lives in the profile rather than in a command allowlist;
-single user, single machine; `~/.config/dsh-gate/` is not writable by a sandboxed agent, but it is
-writable by you and by any unsandboxed process running as your user.
+- **Kernel-enforced writes:** Child processes may write only `{workspace}`, `{derivedData}`, `/tmp`,
+  `os.tmpdir()`, `/dev`, and the `writeRoots` configured for the active capability/step.
+- **No env/argv injection:** Clients never pass raw commands or environment values.
+- **Redacted audit:** `audit.jsonl` records `envKeys`, `agent`, `retries`, `timedOut`, `lock`, and
+  per-step exit codes, never secret env values.
+- **Outside the boundary:** Reads and network are unrestricted; single user, single machine.
 
 ## 9. Uninstall
 
 ```sh
 cd /path/to/project-checkout
-<dsh-gate-checkout>/uninstall.sh                 # remove the LaunchAgent and socket; keep config/logs/audit
-<dsh-gate-checkout>/uninstall.sh --purge         # also delete ~/.config/dsh-gate/<key>/
-<dsh-gate-checkout>/uninstall.sh --dry-run       # print the label/plist/directory that would be removed
+<dsh-gate-checkout>/uninstall.sh           # remove LaunchAgent and socket; keep config/logs/audit
+<dsh-gate-checkout>/uninstall.sh --purge   # also delete ~/.config/dsh-gate/<key>/
 ```
-
-When running from the tool checkout, pass `--root <project-checkout>`.
-
-## 10. Maintenance
-
-- After Xcode / simulator / Gradle upgrades: `dsh-gate doctor`; extend `writeRoots` if needed.
-- Upgrade the tool: update the source checkout, then `./install.sh --root <project>`; it re-copies
-  the runtime and reloads the daemon. Add `--force` only to re-render the config from the template.
-- Audit is not rotated automatically; archive it as needed.
