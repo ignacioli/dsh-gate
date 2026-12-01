@@ -20,12 +20,20 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { VERSION, projectKey, resolveWorkdir, resolveWriteRoots } from '../lib/common.mjs';
+import {
+  VERSION,
+  projectKey,
+  resolveControlledEnv,
+  resolveWorkdir,
+  resolveWriteRoots,
+} from '../lib/common.mjs';
+import { acquireLock, normalizeLockConfig } from '../lib/lock.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, '..');
@@ -545,6 +553,69 @@ wait "$child_pid"
       assert.equal(busyRes.code, 75);
       assert.match(busyRes.stderr, /BUSY/);
       await slowPromise;
+
+      // P3: {only} in env template must fail config validation with CONFIG_INVALID
+      assert.throws(
+        () => resolveControlledEnv([{ BAD_ENV: 'prefix-{only}' }], dummyCtx),
+        (err) => err?.code === 'CONFIG_INVALID' && /cannot use \{only\}/.test(err.message),
+      );
+    });
+
+    await test('external lock stale/ownership safety: live pid, bash lock (no owner.json), dead pid, mismatched token', async () => {
+      const oldDate = new Date(Date.now() - 10_000);
+      const makeLockCfg = (name) =>
+        normalizeLockConfig(
+          { type: 'mkdir', path: path.join(tmpRoot, 'lock-safety', name), timeoutMs: 120, pollMs: 30, staleMs: 50 },
+          { config: v2Config, workspace: projectDir, workdir: projectDir, only: null },
+        );
+
+      // 1. Live holder pid + old mtime -> must NOT break
+      const liveCfg = makeLockCfg('live.lock');
+      mkdirSync(liveCfg.path, { recursive: true });
+      writeFileSync(path.join(liveCfg.path, 'owner.json'), JSON.stringify({ pid: process.pid, token: 'live-tok' }));
+      utimesSync(liveCfg.path, oldDate, oldDate);
+      const liveRes = await acquireLock(liveCfg);
+      assert.equal(liveRes.acquired, false, 'live pid lock must not be broken even when mtime > staleMs');
+      assert.equal(existsSync(liveCfg.path), true);
+
+      // 2. Old directory without owner.json (bash mkdir protocol) -> must NOT break, and release() must NOT delete
+      const bashCfg = makeLockCfg('bash.lock');
+      mkdirSync(bashCfg.path, { recursive: true });
+      utimesSync(bashCfg.path, oldDate, oldDate);
+      const bashWait = await acquireLock(bashCfg);
+      assert.equal(bashWait.acquired, false, 'lock without owner.json must never be treated as stale');
+      assert.equal(existsSync(bashCfg.path), true);
+
+      const swapCfg = makeLockCfg('swap-to-bash.lock');
+      const swapHeld = await acquireLock(swapCfg);
+      assert.equal(swapHeld.acquired, true);
+      rmSync(path.join(swapCfg.path, 'owner.json'), { force: true });
+      swapHeld.release();
+      assert.equal(existsSync(swapCfg.path), true, 'release() must not delete a lock directory lacking owner.json');
+
+      // 3. Dead holder pid + old mtime > staleMs -> break and acquire
+      const deadChild = spawn('/usr/bin/true');
+      const deadPid = deadChild.pid;
+      await new Promise((resolve) => deadChild.once('close', resolve));
+      const deadCfg = makeLockCfg('dead.lock');
+      mkdirSync(deadCfg.path, { recursive: true });
+      writeFileSync(path.join(deadCfg.path, 'owner.json'), JSON.stringify({ pid: deadPid, token: 'dead-tok' }));
+      utimesSync(deadCfg.path, oldDate, oldDate);
+      const deadRes = await acquireLock(deadCfg);
+      assert.equal(deadRes.acquired, true, 'dead pid lock older than staleMs should be broken and acquired');
+      deadRes.release();
+      assert.equal(existsSync(deadCfg.path), false, 'own lock should be deleted on release()');
+
+      // 4. Mismatched token -> release() must NOT delete
+      const mismatchCfg = makeLockCfg('mismatch.lock');
+      const held = await acquireLock(mismatchCfg);
+      assert.equal(held.acquired, true);
+      writeFileSync(
+        path.join(mismatchCfg.path, 'owner.json'),
+        JSON.stringify({ pid: process.pid, token: 'other-holder-token' }),
+      );
+      held.release();
+      assert.equal(existsSync(mismatchCfg.path), true, 'release() must not delete a lock with a different token');
     });
   } finally {
     await stopDaemon(daemon.proc);

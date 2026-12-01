@@ -102,7 +102,8 @@ Non-goals:
 - Environment variables are declared exclusively in `config.json` (`env` maps at top, capability,
   and step levels, merged in that order).
 - Variable names must match `/^[A-Z_][A-Z0-9_]*$/`; values are resolved solely from config templates
-  and placeholders (`{workspace}`, `{workdir}`, `{root}`, `{home}`, `{tmp}`, etc.).
+  and fixed placeholders (`{workspace}`, `{workdir}`, `{root}`, `{home}`, `{tmp}`, etc.). Using
+  `{only}` inside an `env` template is rejected during config validation (`CONFIG_INVALID`).
 - Clients cannot pass environment variable names or values.
 - `audit.jsonl` records only sorted `envKeys`, never values.
 

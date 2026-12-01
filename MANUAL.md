@@ -124,18 +124,36 @@ be either a legacy v0.1.0 step array or a v0.2.0 capability object:
 | Field | Scope | Behavior |
 |---|---|---|
 | `workdir` | top / capability / step | Relative directory inside `{workspace}`. Absolute paths or `..` escapes are rejected (`CONFIG_INVALID`). |
-| `env` | top / capability / step | Controlled env map (`[A-Z_][A-Z0-9_]*` -> template string). Resolved via placeholders only; clients cannot inject env vars. **Audit records `envKeys` only, never values.** |
+| `env` | top / capability / step | Controlled env map (`[A-Z_][A-Z0-9_]*` -> template string). Resolved via fixed placeholders only; `{only}` is forbidden in `env` templates (`CONFIG_INVALID`) and clients cannot inject env vars. **Audit records `envKeys` only, never values.** |
 | `writeRoots` | top / capability / step | Extra Seatbelt writable subpaths. Capability/step `writeRoots` let a specific `run <action>` write a narrow path without granting it to `build`/`test`. |
 | `argv` conditional groups | step | An array entry like `["--tests", "{only}"]` is dropped as a whole when `--only` is omitted and expanded to two argv items when `--only` is passed. |
 | `only` | top / capability | Optional `--only` policy: `{ allowed, prefixes, pattern }`. Leading `-` and `..` are always rejected (`ONLY_INVALID`); policy mismatches return `ONLY_NOT_ALLOWED`. |
 | `preSteps` | capability | Fixed argv steps run before `steps`, under the same Seatbelt profile and per-step timeout. |
 | `retry` | capability | Bounded retry (`maxRetries <= 5`). Requires **both** `matchLog` and `zeroTestsPattern` so real test failures never retry. |
-| `lock` | top / capability | Optional `mkdir` atomic lock (`false` disables per-capability). Waiting past `timeoutMs` exits `73` (`LOCK_TIMEOUT`) and writes an audit entry. |
+| `lock` | top / capability | Optional `mkdir` atomic lock (`false` disables per-capability). Waiting past `timeoutMs` exits `73` (`LOCK_TIMEOUT`) and writes an audit entry. See section 4.1 for behavior when sharing a lock path with external bash `mkdir` scripts. |
 | `timeoutMs` | step / capability / `timeoutsMs` | Hard per-step timeout. Kills the entire process group (`SIGTERM`, then `SIGKILL` after 5s) and records `timedOut: true`. |
 | `transport` | top | Local transport config (`{ type: "unix", path }`). Supports `{key}`, `{projectDir}`, `{runDir}`, `{home}`, `{tmp}`. |
 
 Placeholders: `{workspace}`, `{workdir}`, `{root}`, `{home}`, `{tmp}`, `{project}`, `{derivedData}`,
-`{destination}`, `{scheme:<name>}`, `{only}`.
+`{destination}`, `{scheme:<name>}`, `{only}` (`{only}` is allowed in `argv` only, not in `env`).
+
+### 4.1 Sharing an external `mkdir` lock with bash scripts
+
+When `dsh-gate` shares a `lock.path` directory with host shell scripts that use plain `mkdir` locks
+(which do not write `owner.json`):
+
+- **Never breaks foreign locks:** `staleMs` only breaks a lock when `owner.json` exists, its `pid`
+  is confirmed dead on the local host (`process.kill(pid, 0)` returns `ESRCH`), **and** the lock
+  directory's `mtime` exceeds `staleMs`. A lock directory without `owner.json` is never treated as
+  stale (it is assumed to be held by another protocol such as a bash host gate) and `dsh-gate` will
+  wait until it is removed or `timeoutMs` expires (`LOCK_TIMEOUT`, exit `73`).
+- **Never deletes foreign locks on release:** When `dsh-gate` acquires a lock, it writes a unique
+  `token` and `pid` into `<lock.path>/owner.json`. On `release()`, `dsh-gate` removes the lock
+  directory **only** if `owner.json` exists and its `token` matches the token it wrote. If the
+  directory lacks `owner.json` or carries a different `token`, `dsh-gate` leaves it untouched.
+- **Operational note:** If a bash host script crashes and leaves behind a lock directory without
+  `owner.json`, clear that directory from the host side; `dsh-gate` intentionally refuses to delete
+  locks it cannot prove it owns.
 
 ## 5. Client onboarding
 
@@ -167,7 +185,46 @@ Security invariant across all clients: **allow only the `dsh-gate` entrypoint**,
 - **Setup:** Invoke `dsh-gate build` / `dsh-gate test` directly (optionally with `--agent dsh`).
   Existing v0.1.0 configs work unchanged.
 
-### 5.3 Codex, Claude Code, Cursor, and future agents — generic interface ready (verification TBD)
+### 5.3 Codex (`workspace-write` sandbox) — actionable setup (live smoke TBD after reinstall)
+
+- **Sandbox posture:** Codex runs commands in a `workspace-write` sandbox that restricts writes
+  outside the workspace and may block Unix domain socket access or paths under `~/.config/dsh-gate/`.
+- **Recommended setup:**
+  1. Install and verify the daemon from a normal Terminal (`./install.sh --root ...` and
+     `dsh-gate doctor`).
+  2. Test connectivity from inside Codex's `workspace-write` sandbox:
+     ```sh
+     DSH_GATE_AGENT=codex dsh-gate status
+     ```
+  3. **If connection fails because the sandbox blocks Unix sockets or `~/.config/dsh-gate/`:**
+     - **Option A (allow local socket in Codex config):** enable
+       `sandbox_workspace_write.network_access = true` in your Codex configuration if Codex's
+       sandbox blocks `connect()` on Unix domain sockets.
+     - **Option B (relocate socket to a sandbox-reachable path):** configure `transport.path` in
+       `~/.config/dsh-gate/<key>/config.json` (or reinstall with `--socket`), for example
+       `/tmp/dsh-gate-{key}.sock`, reload the LaunchAgent, and pass `--socket` or
+       `DSH_GATE_SOCKET=/tmp/dsh-gate-<key>.sock` when invoking `dsh-gate` from Codex:
+       ```sh
+       DSH_GATE_AGENT=codex dsh-gate build --socket /tmp/dsh-gate-<key>.sock
+       DSH_GATE_AGENT=codex dsh-gate test --scope unit --only <Filter> --socket /tmp/dsh-gate-<key>.sock
+       ```
+     - Note: moving the socket path does **not** weaken the daemon's Seatbelt write boundary; the
+       socket remains mode `0600` and templates stay in `~/.config/dsh-gate/<key>/config.json`.
+  4. **How to diagnose connectivity failures:**
+     - Exit code `69` with `dsh-gate: cannot reach the daemon for <key>` means the client could not
+       connect. Inspect the second stderr line `dsh-gate: <ERRNO> (unix:<path>)`:
+       - `EPERM` / `EACCES`: Codex's sandbox blocked either the socket directory (`~/.config/dsh-gate`)
+         or the socket `connect()` syscall. Try Option B (`--socket /tmp/...`) and/or Option A
+         (`sandbox_workspace_write.network_access = true`).
+       - `ENOENT`: the daemon is not running (`launchctl print gui/$(id -u)/com.dsh-gate.<key>`), or
+         client and daemon disagree on the socket path (compare `dsh-gate status` from a host
+         Terminal against `DSH_GATE_SOCKET` / `--socket`).
+       - `ECONNREFUSED`: a stale socket file exists with no listening daemon; restart the LaunchAgent.
+  5. **Smoke verification checklist (post-reinstall):** from inside Codex's sandbox, run
+     `dsh-gate status`, `dsh-gate build --agent codex`, and `dsh-gate test --scope <scope> --only <filter> --agent codex`,
+     then verify `"agent": "codex"` entries appear in `~/.config/dsh-gate/<key>/audit.jsonl`.
+
+### 5.4 Claude Code, Cursor, and future agents — generic interface ready (verification TBD)
 
 - **Status:** Not yet verified end-to-end in this release.
 - **How to onboard when testing a new agent:**

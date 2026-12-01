@@ -115,17 +115,25 @@ cd <dsh-gate-checkout>
 | 字段 | 生效层级 | 行为 |
 |---|---|---|
 | `workdir` | 顶层 / 能力 / 步骤 | 相对 `{workspace}` 的子目录。禁止绝对路径或 `..` 逃逸（`CONFIG_INVALID`）。 |
-| `env` | 顶层 / 能力 / 步骤 | 受控环境变量表（变量名须匹配 `[A-Z_][A-Z0-9_]*`），值只能由占位符模板拼出；客户端不可注入。**审计只记 `envKeys`，绝不记值。** |
+| `env` | 顶层 / 能力 / 步骤 | 受控环境变量表（变量名须匹配 `[A-Z_][A-Z0-9_]*`），值只能由固定占位符模板拼出；**禁止在 `env` 模板中使用 `{only}`（校验阶段直接报 `CONFIG_INVALID`）**，客户端不可注入。**审计只记 `envKeys`，绝不记值。** |
 | `writeRoots` | 顶层 / 能力 / 步骤 | 额外允许 Seatbelt 写入的路径。能力/步骤级 `writeRoots` 支持为特定 `run <action>` 授予最小写权限，而不暴露给普通 `build`/`test`。 |
 | `argv` 条件参数组 | 步骤 | 数组项如 `["--tests", "{only}"]` 在未传 `--only` 时整组丢弃；传入 `--only` 时展开为两个独立参数。 |
 | `only` | 顶层 / 能力 | `--only` 白名单策略：`{ allowed, prefixes, pattern }`。始终禁止以 `-` 开头或含 `..`（`ONLY_INVALID`）；不满足白名单返回 `ONLY_NOT_ALLOWED`。 |
 | `preSteps` | 能力 | 主步骤前执行的固定命令，同样受 Seatbelt 与单步超时约束。 |
 | `retry` | 能力 | 有限重跑（`maxRetries <= 5`）。强制同时配置 `matchLog` 与 `zeroTestsPattern`，确保真实测试失败绝不重跑。 |
-| `lock` | 顶层 / 能力 | 可选外部 `mkdir` 原子锁（单个能力可设 `false` 关闭）。等待超时返回 `LOCK_TIMEOUT`（退出码 `73`）并写审计。 |
+| `lock` | 顶层 / 能力 | 可选外部 `mkdir` 原子锁（单个能力可设 `false` 关闭）。等待超时返回 `LOCK_TIMEOUT`（退出码 `73`）并写审计。与外部 bash `mkdir` 锁共用同一路径时的行为见 4.1 节。 |
 | `timeoutMs` | 步骤 / 能力 / `timeoutsMs` | 每步硬时限。超时后杀死整个进程组（先 `SIGTERM`，5 秒后 `SIGKILL`），审计记录 `timedOut: true`。 |
 | `transport` | 顶层 | 本地传输配置（`{ type: "unix", path }`），支持 `{key}`、`{projectDir}`、`{runDir}`、`{home}`、`{tmp}`。 |
 
-可用占位符：`{workspace}`、`{workdir}`、`{root}`、`{home}`、`{tmp}`、`{project}`、`{derivedData}`、`{destination}`、`{scheme:<name>}`、`{only}`。
+可用占位符：`{workspace}`、`{workdir}`、`{root}`、`{home}`、`{tmp}`、`{project}`、`{derivedData}`、`{destination}`、`{scheme:<name>}`、`{only}`（`{only}` 仅允许用于 `argv`，禁止用于 `env`）。
+
+### 4.1 与外部 bash `mkdir` 锁共用同一路径时的行为
+
+当 `dsh-gate` 的 `lock.path` 与宿主 shell 门禁脚本（使用普通 `mkdir` 锁、不写 `owner.json`）共用同一路径时：
+
+- **绝不把外部协议的锁判为过期**：即使配置了 `staleMs`，`dsh-gate` 也只在同时满足以下条件时才清理过期锁：`owner.json` 存在、其中的 `pid` 在本机已确认不存活（`process.kill(pid, 0)` 抛 `ESRCH`），**且**锁目录 `mtime` 超过 `staleMs`。没有 `owner.json` 的锁目录永远不会判过期（视为由 bash 等其他协议持有），`dsh-gate` 只会等待其释放或直至 `timeoutMs` 超时返回 `LOCK_TIMEOUT`（退出码 `73`）。
+- **释放时绝不误删外部锁**：`dsh-gate` 拿锁后会写入带唯一 `token` 与 `pid` 的 `<lock.path>/owner.json`。在 `release()` 时，仅当 `owner.json` 存在且其中的 `token` 等于本次持锁写入的 `token` 才执行删除；若目录无 `owner.json` 或 `token` 不匹配，一律不删除。
+- **运维提示**：若外部 bash 门禁异常退出并遗留了无 `owner.json` 的锁目录，需要由宿主人工或 bash 侧清理；`dsh-gate` 刻意不清理无法证明归属的锁。
 
 ## 5. 客户端接入
 
@@ -146,9 +154,33 @@ cd <dsh-gate-checkout>
 - **沙箱形态**：`(allow default) (deny file-write*)`，可直接连接 Unix socket。
 - **接入方式**：直接调用 `dsh-gate build` / `dsh-gate test`（可选 `--agent dsh`）。原有 v0.1.0 配置无需修改即可继续使用。
 
-### 5.3 Codex、Claude Code、Cursor 及其他 Agent — 通用接口已就绪（实机待验证）
+### 5.3 Codex（`workspace-write` 沙箱）— 可执行接入方案（重装后待实机冒烟）
 
-- **当前状态**：本版本尚未对 Codex 等客户端做完整宿主冒烟验证。
+- **沙箱形态**：Codex 默认在 `workspace-write` 沙箱下运行命令，限制工作区外路径写入，且可能拦截 Unix domain socket 连接或对 `~/.config/dsh-gate/` 的访问。
+- **接入步骤**：
+  1. 在普通终端完成安装与自检（`./install.sh --root ...` 与 `dsh-gate doctor`）。
+  2. 在 Codex 的 `workspace-write` 沙箱内先测连通性：
+     ```sh
+     DSH_GATE_AGENT=codex dsh-gate status
+     ```
+  3. **若连通失败（沙箱拦截 Unix socket 或 `~/.config/dsh-gate/` 路径），按以下两种通用方式处理**：
+     - **方式 A（在 Codex 配置中允许本地 socket）**：若 Codex 沙箱拦截了 Unix domain socket 的 `connect()` 系统调用，在 Codex 配置中尝试开启 `sandbox_workspace_write.network_access = true`。
+     - **方式 B（将 socket 移至沙箱可达路径）**：在 `~/.config/dsh-gate/<key>/config.json` 中配置 `transport.path`（或通过 `install.sh --socket /tmp/dsh-gate-{key}.sock` 重装），重载 LaunchAgent，并在 Codex 中通过 `--socket` 或 `DSH_GATE_SOCKET` 指定同一路径：
+       ```sh
+       DSH_GATE_AGENT=codex dsh-gate build --socket /tmp/dsh-gate-<key>.sock
+       DSH_GATE_AGENT=codex dsh-gate test --scope unit --only <Filter> --socket /tmp/dsh-gate-<key>.sock
+       ```
+     - 说明：移动 socket 路径**不会**放宽 daemon 自身的 Seatbelt 写边界；socket 权限仍为 `0600`，命令模板仍位于 `~/.config/dsh-gate/<key>/config.json`。
+  4. **如何判断连通失败（错误信息与退出码）**：
+     - 退出码 **`69`** 且 stderr 首行出现 `dsh-gate: cannot reach the daemon for <key>` 即表示客户端无法连接 daemon。继续查看第二行 `dsh-gate: <ERRNO> (unix:<path>)`：
+       - `EPERM` / `EACCES`：Codex 沙箱拦截了 socket 所在路径（`~/.config/dsh-gate`）或 socket `connect()` 调用，应改用方式 B（`--socket /tmp/...`）和/或方式 A（`sandbox_workspace_write.network_access = true`）。
+       - `ENOENT`：daemon 未运行（用 `launchctl print gui/$(id -u)/com.dsh-gate.<key>` 检查），或客户端与 daemon 使用了不同的 socket 路径（对比宿主终端 `dsh-gate status` 中的 `socket` 字段与 `DSH_GATE_SOCKET` / `--socket`）。
+       - `ECONNREFUSED`：socket 文件残留但对应 daemon 进程已退出，需重启 LaunchAgent。
+  5. **实机冒烟核对清单（重装后执行）**：在 Codex 沙箱内实跑 `dsh-gate status`、`dsh-gate build --agent codex` 与一次 `dsh-gate test --scope <scope> --only <filter> --agent codex`，确认 `~/.config/dsh-gate/<key>/audit.jsonl` 出现对应 `"agent": "codex"` 留痕。
+
+### 5.4 Claude Code、Cursor 及其他 Agent — 通用接口已就绪（实机待验证）
+
+- **当前状态**：本版本尚未对 Claude Code / Cursor 等客户端做端到端冒烟验证。
 - **后续接入方法**：
   1. 确认目标 agent 沙箱是否能连接默认 Unix socket。
   2. 若无法访问 `~/.config/dsh-gate`，通过 `config.transport.path`（如 `/tmp/dsh-gate-{key}.sock`）与客户端 `DSH_GATE_SOCKET` / `--socket` 调整到可达路径。
