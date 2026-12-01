@@ -141,10 +141,12 @@ cd <dsh-gate-checkout>
 
 ### 5.1 Antigravity（`agy` CLI / App）— 已实机验证（v0.2.0）
 
-- **实测沙箱表现**：在 Antigravity 默认标准沙箱下，直接调用工作区外的 `~/.local/bin/dsh-gate` 会被拦截并返回退出码 `127`（`zsh:1: operation not permitted: dsh-gate`）。
+- **已知沙箱限制与处理方法**：在 Antigravity 默认标准沙箱下，直接调用工作区外的 `~/.local/bin/dsh-gate`（或从非目标项目的工作区跨目录调用）会被沙箱拦截，报退出码 `127`（`zsh:1: operation not permitted: dsh-gate`）。处理方法：
+  - **以使用方仓库作为 Agy 的当前工作区**，和/或
+  - **仅对 `dsh-gate` 命令前缀配置「始终允许（Always Allow）」**（绝不放行底层 `xcodebuild` / `gradlew`）。
 - **已验证的接入方式**：
   1. 在普通终端完成安装与自检（`./install.sh --root ...` 与 `dsh-gate doctor`）。
-  2. 在 Antigravity 中**仅对 `dsh-gate` 做命令前缀级「始终允许」**（绝不放行底层 `xcodebuild` / `gradlew`）。写边界仍由 daemon 侧 Seatbelt 与用户持有的 `~/.config/dsh-gate/<key>/config.json` 强制执行。
+  2. 在 Agy 中以使用方仓库为工作区，或仅对 **`dsh-gate`** 做命令前缀级「始终允许」。写边界仍由 daemon 侧 Seatbelt 与用户持有的 `~/.config/dsh-gate/<key>/config.json` 强制执行。
   3. 传入 `--agent agy` 或设置 `DSH_GATE_AGENT=agy`，让 `audit.jsonl` 为每次执行与拒绝记录 `"agent": "agy"`。
   4. 已在 v0.2.0 完成全链路冒烟验证（`status`、`doctor` 10/10 含 `write-outside-denied`、`build`、带 `--only` 的 `test --scope unit` 及 `SCOPE_INVALID` / `ONLY_INVALID` / `ACTION_INVALID` 拒绝留痕）；完整测试方案与实测记录见 [DESIGN.zh.md](DESIGN.zh.md) 第 7 节。
 - **分工边界**：`dsh-gate` 负责确定性的构建、自动化测试与受控能力自查；交互式模拟器调试、UI 感知与预览（`android layout`、`android screen`、`adb`、Device Hub、Compose Preview）继续走 Antigravity 自带的 Android 插件能力。
