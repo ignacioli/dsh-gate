@@ -33,6 +33,7 @@ const HELP = `dsh-gate ${VERSION} — 通用 AI coding agent 沙箱外构建、�
   dsh-gate status                           查看本项目的 daemon 状态与配置
   dsh-gate doctor [--json]                  自检（配置、命令、workdir、env、沙箱边界、工具链）
   dsh-gate audit [--lines N] [--json]       查看审计记录（默认 20 行）
+  dsh-gate --version                        输出版本号
   dsh-gate --help
 
 通用选项:
@@ -50,6 +51,11 @@ const args = process.argv.slice(2);
 
 if (args.length === 0 || args.includes('-h') || args.includes('--help') || args[0] === 'help') {
   process.stdout.write(HELP);
+  process.exit(0);
+}
+
+if (args[0] === '--version' || args[0] === '-V') {
+  process.stdout.write(`${VERSION}\n`);
   process.exit(0);
 }
 

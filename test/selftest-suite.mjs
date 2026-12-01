@@ -382,6 +382,10 @@ wait "$child_pid"
 
   try {
     await test('status and doctor report v0.2.0, actions, java-home, and Seatbelt write-outside-denied', async () => {
+      const verRes = await runClient(['--version'], { cwd: projectDir });
+      assert.equal(verRes.code, 0);
+      assert.equal(verRes.stdout.trim(), VERSION);
+
       const statusRes = await runClient(['status'], { cwd: projectDir });
       assert.equal(statusRes.code, 0);
       const status = JSON.parse(statusRes.stdout);
