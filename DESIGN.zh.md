@@ -138,16 +138,15 @@
 ### 7.2 实测结果
 
 测试环境：macOS、Node v26.13.1、git 2.56.0、Xcode iOS Simulator SDK 27.2、`dsh-gate` v0.2.0。
+运行时版本说明：以下客户端实机冒烟使用的 daemon 均来自 `704b4cd` 安装的运行时；`--version` / `-V` 提交（`dc1c98a`）在冒烟之后追加，需重新执行 `install.sh` 后生效。
 
-| 阶段 / 项 | 命令 / 用例 | 退出码 | 实测结果 |
+| 客户端 / 阶段 | 配置与命令 | 退出码 | 实测结果 |
 |---|---|---:|---|
-| 离线自测 | `./selftest.sh` | `0` | **13/13 PASS**（含真实 `sandbox-exec` `write-outside-denied`、`env` 脱敏、外部锁归属/回滚、Android `workdir` 与条件 `--tests`） |
-| 阶段 A（`agy` 默认沙箱） | 未放行直接执行 `dsh-gate status` / `test` / `build` | `127` | 被默认沙箱拦截：`zsh:1: operation not permitted: dsh-gate`（证实需对 `dsh-gate` 做前缀级始终允许） |
-| 阶段 B（`agy` 前缀放行） | `dsh-gate status` | `0` | `version: "0.2.0"`，worktree 正确解析到主 checkout key |
-| 阶段 B（`agy` 前缀放行） | `dsh-gate doctor` | `0` | **10/10 PASS**（`config-file`、`transport`、`root-match`、`capabilities`、`plan-validation`、`steps`、`workdirs`、`commands`、`write-outside-denied`、`simulator`） |
-| 阶段 B（`agy` 前缀放行） | `dsh-gate test --scope unit --only <Suite>/<Class> --agent agy` | `0` | `Executed 2 tests, with 0 failures`，`** TEST SUCCEEDED **`（41s） |
-| 阶段 B（`agy` 前缀放行） | `dsh-gate build --agent agy` | `0` | `** TEST BUILD SUCCEEDED **`（增量 2s） |
-| 阶段 C（负向拦截） | `test --scope __invalid__`、`test --only -evil`、`run __unknown__` | `2` | 分别拒绝为 `SCOPE_INVALID`、`ONLY_INVALID`、`ACTION_INVALID` |
-| 阶段 C（审计核验） | `dsh-gate audit --lines 6 --json` | `0` | 阶段 B 执行与阶段 C 拒绝全部留痕，含 `"agent": "agy"`、`steps`、`durationMs`、`envKeys` |
+| 离线自测 | `./selftest.sh` | `0` | **13/13 PASS**（真实 `sandbox-exec` `write-outside-denied`、`env` 脱敏、外部锁归属/回滚、Android `workdir` 与条件 `--tests`） |
+| **宿主直接调用** | 在 `<consumer repo>` 直接运行 `status` / `doctor` / `build` / `test` | `0` | `version: "0.2.0"`，`doctor` **10/10 通过**（含 `write-outside-denied`），`build` 与 `test` 通过 |
+| **Codex**（`Codex CLI 0.172.0`） | `codex exec -s workspace-write -c sandbox_workspace_write.network_access=true`，默认 socket `~/.config/dsh-gate/<key>/run/gate.sock`：`status`、`test --scope unit --only <one test class> --agent codex`、`build --agent codex` | `0` | `status` `configured: true`；`test` 2 个测试 / 0 失败 / `TEST SUCCEEDED`（20s）；`build` 增量 2s；`audit.jsonl` 新增 2 条（`"agent": "codex"`、`exit: 0`、`envKeys: []`）；工作区 0 文件改动。未测项：`network_access=false` 与拒绝路径 |
+| **Agy — 阶段 A** | 默认沙箱（`BypassSandbox: false`）：`status` / `test` / `build` | `127` | 必然拦截：`zsh:1: operation not permitted: dsh-gate`（请求未到达 daemon） |
+| **Agy — 阶段 B** | 仅对 `dsh-gate` 前缀 Always Allow（不放行 `xcodebuild`/`gradlew`）：`status`、`doctor`、`test --scope unit --only <one test class> --agent agy`、`build --agent agy` | `0` | `status` `version: "0.2.0"`；`doctor` **10/10 通过**（含 `write-outside-denied`）；`test` 2 个测试 / 0 失败 / `TEST SUCCEEDED`（41s）；`build` 增量 2s（`TEST BUILD SUCCEEDED`） |
+| **Agy — 阶段 C** | 仅对 `dsh-gate` 前缀 Always Allow：`test --scope __invalid__`、`test --only -evil`、`run __unknown__`（均带 `--agent agy`） | `2` | 分别以 `SCOPE_INVALID`、`ONLY_INVALID`、`ACTION_INVALID` 被拒。审计共 5 条 `"agent": "agy"`：2 条成功记录含 `"envKeys": []`，3 条被拒记录不含 `envKeys`（执行前即被拒） |
 
-> 说明：真实 Android Gradle 项目的线上配置冒烟与 Codex 全套多命令冒烟待具体项目重装配置后补充；Android 的 `workdir`、`env`、`java-home`、条件参数组 `["--tests", "{only}"]` 与 `--only` 前缀白名单已在 `./selftest.sh` 中端到端验证通过。
+> 说明：真实 Android Gradle 项目的线上配置冒烟待项目接入时补充；Android 的 `workdir`、`env`、`java-home`、条件参数组 `["--tests", "{only}"]` 与 `--only` 前缀白名单已在 `./selftest.sh` 中端到端验证通过。

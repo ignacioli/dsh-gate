@@ -87,9 +87,10 @@ Or run a live check against an installed project:
 
 | Client | Status | Integration approach |
 |---|---|---|
-| **agy (Antigravity CLI / App)** | **Verified (v0.2.0)** | Prefix-allow `dsh-gate` only (never raw `xcodebuild`/`gradlew`); verified end-to-end (`status`, `doctor` 10/10, `build`, `test --only`, rejections, `audit.jsonl`) |
+| **agy (Antigravity CLI / App)** | **Verified (v0.2.0)** | Prefix-allow `dsh-gate` only (never raw `xcodebuild`/`gradlew`); verified Stages A/B/C (`status`, `doctor` 10/10, `build`, `test --only`, rejections, `audit.jsonl`) |
+| **Codex (Codex CLI 0.172.0)** | **Verified (v0.2.0)** | `codex exec -s workspace-write -c sandbox_workspace_write.network_access=true` using default socket; `status`, `build`, `test --only`, and `audit.jsonl` verified (`network_access=false` and rejection paths TBD) |
 | **dsh (DeepSeek Harness)** | Verified (compatible) | Direct invocation; v0.1.0 configs remain fully supported |
-| **Codex / Claude Code / Cursor / others** | Generic interface ready | Universal CLI + configurable socket transport + `--agent` audit tag; see [MANUAL.md](MANUAL.md) section 5 |
+| **Claude Code / Cursor / others** | Generic interface ready | Universal CLI + configurable socket transport + `--agent` audit tag; see [MANUAL.md](MANUAL.md) section 5 |
 
 ## Documentation
 

@@ -163,25 +163,32 @@ Security invariant across all clients: **allow only the `dsh-gate` entrypoint**,
 
 ### 5.1 Antigravity (`agy` CLI / App) — verified (v0.2.0)
 
-- **Known sandbox pitfall & workaround:** Under Antigravity's default sandbox, invoking `dsh-gate`
-  installed outside the active workspace (e.g. `~/.local/bin/dsh-gate`, or targeting a repository
-  outside the current Agy workspace) fails with exit code `127`
-  (`zsh:1: operation not permitted: dsh-gate`). To avoid this:
-  - Open the **target (consumer) repository as the active Agy workspace**, and/or
-  - Grant command-prefix approval ("Always Allow") for the **`dsh-gate` prefix only** (never
-    approve raw `xcodebuild` or `gradlew`).
-- **Verified setup:**
-  1. Install and verify the project daemon from a normal Terminal (`./install.sh --root ...` and
-     `dsh-gate doctor`).
-  2. Configure Agy using the consumer repository as workspace or prefix-allow **`dsh-gate`** only.
-     The daemon's own Seatbelt profile and user-owned `~/.config/dsh-gate/<key>/config.json`
-     continue to enforce the write boundary.
-  3. Pass `--agent agy` (or export `DSH_GATE_AGENT=agy`) so `audit.jsonl` tags every run and
-     rejection with `"agent": "agy"`.
-  4. Verified end-to-end on v0.2.0 (`status`, `doctor` 10/10 including `write-outside-denied`,
-     `build`, filtered `test --scope unit --only ...`, and `SCOPE_INVALID` / `ONLY_INVALID` /
-     `ACTION_INVALID` rejections); see [DESIGN.md](DESIGN.md) section 7 for the full test plan and
-     measured record.
+- **Default sandbox behavior (Stage A — deterministic):** Under Antigravity's default sandbox
+  (`BypassSandbox: false`), invoking `dsh-gate status`, `dsh-gate test`, and `dsh-gate build`
+  consistently fails with exit code `127` and `zsh:1: operation not permitted: dsh-gate`. Requests
+  never reach the daemon.
+- **Verified integration (Stage B — prefix-allow `dsh-gate` only):**
+  1. Install and verify the project daemon from a normal Terminal (`./install.sh --root <consumer repo>`
+     and `dsh-gate doctor`).
+  2. In Antigravity, grant command-prefix approval ("Always Allow") for **`dsh-gate` only** — never
+     approve raw `xcodebuild` or `gradlew`. The daemon's Seatbelt profile and user-owned
+     `~/.config/dsh-gate/<key>/config.json` continue to enforce the write boundary.
+  3. Pass `--agent agy` (or export `DSH_GATE_AGENT=agy`) so `audit.jsonl` records `"agent": "agy"`.
+- **Measured three-stage verification (2026-12-01, under `dsh-gate` prefix-allow only):**
+  - **Stage A (default sandbox, `BypassSandbox: false`):** `status`, `test`, and `build` all exited
+    `127` (`operation not permitted: dsh-gate`); no request reached the daemon.
+  - **Stage B (prefix-allow `dsh-gate` only):**
+    - `dsh-gate status`: exit `0` (`version: "0.2.0"`).
+    - `dsh-gate doctor`: exit `0`, **10/10 PASS** (including `write-outside-denied`).
+    - `dsh-gate test --scope unit --only <one test class> --agent agy`: exit `0`, 2 tests executed,
+      0 failures (`TEST SUCCEEDED`), 41s.
+    - `dsh-gate build --agent agy`: exit `0`, incremental build 2s (`TEST BUILD SUCCEEDED`).
+  - **Stage C (negative rejections):** Three invalid requests all exited `2` with rejection codes
+    `SCOPE_INVALID`, `ONLY_INVALID`, and `ACTION_INVALID`.
+  - **Audit trail:** All 5 entries carry `"agent": "agy"`. The 2 successful execution entries
+    include `"envKeys": []`; the 3 rejected entries omit `envKeys` because they are rejected before
+    step execution.
+  - See [DESIGN.md](DESIGN.md) section 7 for the full side-by-side record.
 - **Role boundary:** Use `dsh-gate` for deterministic builds, unit tests, and approved actions; use
   Antigravity's native Android tools (`android layout`, `android screen`, `adb`, Device Hub, Compose
   Preview) for interactive emulator debugging and UI inspection.
@@ -192,44 +199,53 @@ Security invariant across all clients: **allow only the `dsh-gate` entrypoint**,
 - **Setup:** Invoke `dsh-gate build` / `dsh-gate test` directly (optionally with `--agent dsh`).
   Existing v0.1.0 configs work unchanged.
 
-### 5.3 Codex (`workspace-write` sandbox) — actionable setup (live smoke TBD after reinstall)
+### 5.3 Codex (`workspace-write` sandbox) — verified (v0.2.0)
 
-- **Sandbox posture:** Codex runs commands in a `workspace-write` sandbox that restricts writes
-  outside the workspace and may block Unix domain socket access or paths under `~/.config/dsh-gate/`.
-- **Recommended setup:**
-  1. Install and verify the daemon from a normal Terminal (`./install.sh --root ...` and
+- **Verified record (2026-12-01):**
+  - **Client & launch:** `Codex CLI 0.172.0` invoked with
+    `codex exec -s workspace-write -c sandbox_workspace_write.network_access=true`.
+  - **Transport:** Default Unix socket `~/.config/dsh-gate/<key>/run/gate.sock` worked directly
+    without `--socket` or `transport.path`. **Conclusion: Option B (relocating the socket) is not
+    needed.**
+  - **Measured results:**
+    - `dsh-gate status`: exit `0`, `version: "0.2.0"`, `configured: true`.
+    - `dsh-gate test --scope unit --only <one test class> --agent codex`: exit `0`, 2 tests,
+      0 failures, `TEST SUCCEEDED`, 20s.
+    - `dsh-gate build --agent codex`: exit `0`, incremental build 2s.
+    - `audit.jsonl`: 2 new entries, both with `"agent": "codex"`, `"exit": 0`, and `"envKeys": []`.
+    - No files were modified in `<consumer repo>` during the smoke run.
+  - **Not yet covered:**
+    - `sandbox_workspace_write.network_access=false` was not tested, so it is not yet confirmed
+      whether Option A (`network_access=true`) is strictly required.
+    - Rejection paths (`SCOPE_INVALID`, `ONLY_INVALID`, `ACTION_INVALID`) were not exercised from
+      Codex.
+- **Setup & fallback options:**
+  1. Install and verify the daemon from a normal Terminal (`./install.sh --root <consumer repo>` and
      `dsh-gate doctor`).
-  2. Test connectivity from inside Codex's `workspace-write` sandbox:
-     ```sh
-     DSH_GATE_AGENT=codex dsh-gate status
-     ```
-  3. **If connection fails because the sandbox blocks Unix sockets or `~/.config/dsh-gate/`:**
-     - **Option A (allow local socket in Codex config):** enable
-       `sandbox_workspace_write.network_access = true` in your Codex configuration if Codex's
-       sandbox blocks `connect()` on Unix domain sockets.
-     - **Option B (relocate socket to a sandbox-reachable path):** configure `transport.path` in
-       `~/.config/dsh-gate/<key>/config.json` (or reinstall with `--socket`), for example
-       `/tmp/dsh-gate-{key}.sock`, reload the LaunchAgent, and pass `--socket` or
-       `DSH_GATE_SOCKET=/tmp/dsh-gate-<key>.sock` when invoking `dsh-gate` from Codex:
-       ```sh
-       DSH_GATE_AGENT=codex dsh-gate build --socket /tmp/dsh-gate-<key>.sock
-       DSH_GATE_AGENT=codex dsh-gate test --scope unit --only <Filter> --socket /tmp/dsh-gate-<key>.sock
-       ```
-     - Note: moving the socket path does **not** weaken the daemon's Seatbelt write boundary; the
-       socket remains mode `0600` and templates stay in `~/.config/dsh-gate/<key>/config.json`.
+  2. Start Codex with `codex exec -s workspace-write -c sandbox_workspace_write.network_access=true`
+     and verify `DSH_GATE_AGENT=codex dsh-gate status`.
+  3. **Fallback if a stricter sandbox blocks `~/.config/dsh-gate/` (Option B):** configure
+     `transport.path` in `~/.config/dsh-gate/<key>/config.json` (e.g. `/tmp/dsh-gate-{key}.sock`),
+     reload the LaunchAgent, and pass `--socket` or `DSH_GATE_SOCKET`. Moving the socket path does
+     **not** weaken the daemon's Seatbelt write boundary; the socket stays mode `0600` and templates
+     stay in `~/.config/dsh-gate/<key>/config.json`.
   4. **How to diagnose connectivity failures:**
      - Exit code `69` with `dsh-gate: cannot reach the daemon for <key>` means the client could not
        connect. Inspect the second stderr line `dsh-gate: <ERRNO> (unix:<path>)`:
-       - `EPERM` / `EACCES`: Codex's sandbox blocked either the socket directory (`~/.config/dsh-gate`)
-         or the socket `connect()` syscall. Try Option B (`--socket /tmp/...`) and/or Option A
-         (`sandbox_workspace_write.network_access = true`).
+       - `EPERM` / `EACCES`: the sandbox blocked either the socket path (`~/.config/dsh-gate`) or
+         `connect()`; verify `network_access=true` and/or try Option B (`--socket /tmp/...`).
        - `ENOENT`: the daemon is not running (`launchctl print gui/$(id -u)/com.dsh-gate.<key>`), or
-         client and daemon disagree on the socket path (compare `dsh-gate status` from a host
-         Terminal against `DSH_GATE_SOCKET` / `--socket`).
+         client and daemon disagree on the socket path.
        - `ECONNREFUSED`: a stale socket file exists with no listening daemon; restart the LaunchAgent.
-  5. **Smoke verification checklist (post-reinstall):** from inside Codex's sandbox, run
-     `dsh-gate status`, `dsh-gate build --agent codex`, and `dsh-gate test --scope <scope> --only <filter> --agent codex`,
-     then verify `"agent": "codex"` entries appear in `~/.config/dsh-gate/<key>/audit.jsonl`.
+  5. **Reproduction steps:** from inside Codex's sandbox in `<consumer repo>`, run:
+     ```sh
+     dsh-gate status
+     dsh-gate test --scope unit --only <one test class> --agent codex
+     dsh-gate build --agent codex
+     ```
+     Then confirm `"agent": "codex"` entries appear in `~/.config/dsh-gate/<key>/audit.jsonl`.
+  6. **zsh exit-code note:** in `zsh`, `${PIPESTATUS[0]}` is empty. To capture the real exit code
+     of `dsh-gate`, avoid piping its output or use `$pipestatus[1]`.
 
 ### 5.4 Claude Code, Cursor, and future agents — generic interface ready (verification TBD)
 
@@ -245,7 +261,7 @@ Security invariant across all clients: **allow only the `dsh-gate` entrypoint**,
 
 ## 6. Case study: Multi-platform mobile monorepo (example config)
 
-The following anonymized example shows how a real iOS + Android project (such as FineCoach, using
+The following anonymized example shows how a real iOS + Android `<consumer repo>` (using
 placeholder paths and fictional identifiers) configures `~/.config/dsh-gate/<key>/config.json`
 without putting any project-specific values into `dsh-gate` itself:
 

@@ -189,19 +189,19 @@ fields are absent) continue to work without modification.
 ### 7.2 Measured results
 
 Environment: macOS, Node v26.13.1, git 2.56.0, Xcode iOS Simulator SDK 27.2, `dsh-gate` v0.2.0.
+Runtime note: all live client smoke runs below talked to a daemon installed from commit `704b4cd`;
+the `--version` / `-V` commit (`dc1c98a`) was added afterwards and takes effect after reinstalling
+with `install.sh`.
 
-| Stage / Check | Command / Case | Exit | Result |
+| Client / Stage | Setup & Command | Exit | Result |
 |---|---|---:|---|
-| Offline suite | `./selftest.sh` | `0` | **13/13 PASS** (including real `sandbox-exec` `write-outside-denied`, `env` redaction, lock ownership/rollback, Android `workdir` & conditional `--tests`) |
-| Stage A (`agy` default sandbox) | `dsh-gate status` / `test` / `build` (without prefix bypass) | `127` | Blocked by default sandbox: `zsh:1: operation not permitted: dsh-gate` (confirms prefix-allow on `dsh-gate` is required) |
-| Stage B (`agy` prefix-allow) | `dsh-gate status` | `0` | `version: "0.2.0"`, worktree resolved to primary checkout key |
-| Stage B (`agy` prefix-allow) | `dsh-gate doctor` | `0` | **10/10 PASS** (`config-file`, `transport`, `root-match`, `capabilities`, `plan-validation`, `steps`, `workdirs`, `commands`, `write-outside-denied`, `simulator`) |
-| Stage B (`agy` prefix-allow) | `dsh-gate test --scope unit --only <Suite>/<Class> --agent agy` | `0` | `Executed 2 tests, with 0 failures`, `** TEST SUCCEEDED **` (41s) |
-| Stage B (`agy` prefix-allow) | `dsh-gate build --agent agy` | `0` | `** TEST BUILD SUCCEEDED **` (2s incremental) |
-| Stage C (rejections) | `test --scope __invalid__`, `test --only -evil`, `run __unknown__` | `2` | Rejected as `SCOPE_INVALID`, `ONLY_INVALID`, `ACTION_INVALID` |
-| Stage C (audit) | `dsh-gate audit --lines 6 --json` | `0` | All Stage B runs and Stage C rejections recorded with `"agent": "agy"`, `steps`, `durationMs`, and `envKeys` |
+| Offline suite | `./selftest.sh` | `0` | **13/13 PASS** (real `sandbox-exec` `write-outside-denied`, `env` redaction, lock ownership/rollback, Android `workdir` & conditional `--tests`) |
+| **Host direct** | `dsh-gate status` / `doctor` / `build` / `test` from `<consumer repo>` | `0` | `version: "0.2.0"`, `doctor` **10/10 PASS** (incl. `write-outside-denied`), `build` & `test` passed |
+| **Codex** (`Codex CLI 0.172.0`) | `codex exec -s workspace-write -c sandbox_workspace_write.network_access=true`, default socket `~/.config/dsh-gate/<key>/run/gate.sock`: `status`, `test --scope unit --only <one test class> --agent codex`, `build --agent codex` | `0` | `status` `configured: true`; `test` 2 tests / 0 failures / `TEST SUCCEEDED` (20s); `build` incremental 2s; 2 `audit.jsonl` entries (`"agent": "codex"`, `exit: 0`, `envKeys: []`); 0 workspace edits. Not yet tested: `network_access=false` and rejection paths |
+| **Agy — Stage A** | Default sandbox (`BypassSandbox: false`): `status` / `test` / `build` | `127` | Deterministic block: `zsh:1: operation not permitted: dsh-gate` (request never reaches daemon) |
+| **Agy — Stage B** | Prefix-allow `dsh-gate` only (never `xcodebuild`/`gradlew`): `status`, `doctor`, `test --scope unit --only <one test class> --agent agy`, `build --agent agy` | `0` | `status` `version: "0.2.0"`; `doctor` **10/10 PASS** (incl. `write-outside-denied`); `test` 2 tests / 0 failures / `TEST SUCCEEDED` (41s); `build` incremental 2s (`TEST BUILD SUCCEEDED`) |
+| **Agy — Stage C** | Prefix-allow `dsh-gate` only: `test --scope __invalid__`, `test --only -evil`, `run __unknown__` (with `--agent agy`) | `2` | Rejected as `SCOPE_INVALID`, `ONLY_INVALID`, `ACTION_INVALID`. Audit contains 5 `"agent": "agy"` entries: 2 successful runs with `"envKeys": []`, and 3 rejected entries without `envKeys` (rejected pre-execution) |
 
-> Note: Real-project Android Gradle smoke on a live Android config and full Codex multi-command
-> smoke remain tracked for post-reinstall project onboarding; Android `workdir`, `env`,
-> `java-home`, conditional `["--tests", "{only}"]`, and `--only` prefix allowlists are verified in
-> `./selftest.sh`.
+> Note: Real-project Android Gradle smoke on a live Android config remains tracked for project
+> onboarding; Android `workdir`, `env`, `java-home`, conditional `["--tests", "{only}"]`, and
+> `--only` prefix allowlists are verified in `./selftest.sh`.

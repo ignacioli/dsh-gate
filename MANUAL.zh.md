@@ -139,16 +139,23 @@ cd <dsh-gate-checkout>
 
 所有客户端共用同一条安全原则：**只放行 `dsh-gate` 单一入口**，绝不放行底层 `xcodebuild`、`gradlew` 或跳过宿主锁。Daemon 侧 Seatbelt 写边界、不可被 agent 修改的 `~/.config/dsh-gate/` 配置与 `audit.jsonl` 保持不变。
 
-### 5.1 Antigravity（`agy` CLI / App）— 已实机验证（v0.2.0）
+### 5.1 Antigravity（`agy` CLI / App）— 已验证（v0.2.0）
 
-- **已知沙箱限制与处理方法**：在 Antigravity 默认标准沙箱下，直接调用工作区外的 `~/.local/bin/dsh-gate`（或从非目标项目的工作区跨目录调用）会被沙箱拦截，报退出码 `127`（`zsh:1: operation not permitted: dsh-gate`）。处理方法：
-  - **以使用方仓库作为 Agy 的当前工作区**，和/或
-  - **仅对 `dsh-gate` 命令前缀配置「始终允许（Always Allow）」**（绝不放行底层 `xcodebuild` / `gradlew`）。
-- **已验证的接入方式**：
-  1. 在普通终端完成安装与自检（`./install.sh --root ...` 与 `dsh-gate doctor`）。
-  2. 在 Agy 中以使用方仓库为工作区，或仅对 **`dsh-gate`** 做命令前缀级「始终允许」。写边界仍由 daemon 侧 Seatbelt 与用户持有的 `~/.config/dsh-gate/<key>/config.json` 强制执行。
-  3. 传入 `--agent agy` 或设置 `DSH_GATE_AGENT=agy`，让 `audit.jsonl` 为每次执行与拒绝记录 `"agent": "agy"`。
-  4. 已在 v0.2.0 完成全链路冒烟验证（`status`、`doctor` 10/10 含 `write-outside-denied`、`build`、带 `--only` 的 `test --scope unit` 及 `SCOPE_INVALID` / `ONLY_INVALID` / `ACTION_INVALID` 拒绝留痕）；完整测试方案与实测记录见 [DESIGN.zh.md](DESIGN.zh.md) 第 7 节。
+- **阶段 A（默认沙箱 `BypassSandbox: false`，必然发生）**：在 Antigravity 默认沙箱下，`dsh-gate status`、`dsh-gate test`、`dsh-gate build` 均必然返回退出码 `127`，报错 `zsh:1: operation not permitted: dsh-gate`，请求不会到达 daemon。
+- **阶段 B（已验证的接入方式：仅对 `dsh-gate` 前缀配置 Always Allow）**：
+  1. 在普通终端完成安装与自检（`./install.sh --root <consumer repo>` 与 `dsh-gate doctor`）。
+  2. 在 Antigravity 中**只对 `dsh-gate` 前缀配置「始终允许（Always Allow）」**，不放行 `xcodebuild` 和 `gradlew`。写边界仍由 daemon 侧 Seatbelt 与用户持有的 `~/.config/dsh-gate/<key>/config.json` 强制执行。
+  3. 传入 `--agent agy`（或设置 `DSH_GATE_AGENT=agy`），让 `audit.jsonl` 记录 `"agent": "agy"`。
+- **三阶段实测结果（2026-12-01，基于「仅放行 `dsh-gate` 前缀」设置验证）**：
+  - **阶段 A（默认沙箱 `BypassSandbox: false`）**：`status`、`test`、`build` 均退出 `127`（`operation not permitted: dsh-gate`），请求未到达 daemon。
+  - **阶段 B（仅放行 `dsh-gate` 前缀）**：
+    - `dsh-gate status`：退出 `0`（`version: "0.2.0"`）。
+    - `dsh-gate doctor`：退出 `0`，**10/10 通过**（含 `write-outside-denied`）。
+    - `dsh-gate test --scope unit --only <one test class> --agent agy`：退出 `0`，跑了 2 个测试，0 失败（`TEST SUCCEEDED`），耗时 41 秒。
+    - `dsh-gate build --agent agy`：退出 `0`，增量构建 2 秒通过（`TEST BUILD SUCCEEDED`）。
+  - **阶段 C（负向拒绝）**：三种非法请求均以退出码 `2` 被拒，拒绝码分别为 `SCOPE_INVALID`、`ONLY_INVALID`、`ACTION_INVALID`。
+  - **审计记录**：共 5 条记录，均带 `"agent": "agy"`；其中 2 条成功记录包含 `"envKeys": []`，3 条被拒记录不含 `envKeys`（请求在执行前即被拒绝）。
+  - 完整三方对照记录见 [DESIGN.zh.md](DESIGN.zh.md) 第 7 节。
 - **分工边界**：`dsh-gate` 负责确定性的构建、自动化测试与受控能力自查；交互式模拟器调试、UI 感知与预览（`android layout`、`android screen`、`adb`、Device Hub、Compose Preview）继续走 Antigravity 自带的 Android 插件能力。
 
 ### 5.2 DeepSeek Harness（`dsh`）— 已验证
@@ -156,29 +163,38 @@ cd <dsh-gate-checkout>
 - **沙箱形态**：`(allow default) (deny file-write*)`，可直接连接 Unix socket。
 - **接入方式**：直接调用 `dsh-gate build` / `dsh-gate test`（可选 `--agent dsh`）。原有 v0.1.0 配置无需修改即可继续使用。
 
-### 5.3 Codex（`workspace-write` 沙箱）— 可执行接入方案（重装后待实机冒烟）
+### 5.3 Codex（`workspace-write` 沙箱）— 已验证（v0.2.0）
 
-- **沙箱形态**：Codex 默认在 `workspace-write` 沙箱下运行命令，限制工作区外路径写入，且可能拦截 Unix domain socket 连接或对 `~/.config/dsh-gate/` 的访问。
-- **接入步骤**：
-  1. 在普通终端完成安装与自检（`./install.sh --root ...` 与 `dsh-gate doctor`）。
-  2. 在 Codex 的 `workspace-write` 沙箱内先测连通性：
-     ```sh
-     DSH_GATE_AGENT=codex dsh-gate status
-     ```
-  3. **若连通失败（沙箱拦截 Unix socket 或 `~/.config/dsh-gate/` 路径），按以下两种通用方式处理**：
-     - **方式 A（在 Codex 配置中允许本地 socket）**：若 Codex 沙箱拦截了 Unix domain socket 的 `connect()` 系统调用，在 Codex 配置中尝试开启 `sandbox_workspace_write.network_access = true`。
-     - **方式 B（将 socket 移至沙箱可达路径）**：在 `~/.config/dsh-gate/<key>/config.json` 中配置 `transport.path`（或通过 `install.sh --socket /tmp/dsh-gate-{key}.sock` 重装），重载 LaunchAgent，并在 Codex 中通过 `--socket` 或 `DSH_GATE_SOCKET` 指定同一路径：
-       ```sh
-       DSH_GATE_AGENT=codex dsh-gate build --socket /tmp/dsh-gate-<key>.sock
-       DSH_GATE_AGENT=codex dsh-gate test --scope unit --only <Filter> --socket /tmp/dsh-gate-<key>.sock
-       ```
-     - 说明：移动 socket 路径**不会**放宽 daemon 自身的 Seatbelt 写边界；socket 权限仍为 `0600`，命令模板仍位于 `~/.config/dsh-gate/<key>/config.json`。
+- **实测记录（2026-12-01）**：
+  - **客户端与启动方式**：`Codex CLI 0.172.0`，启动命令为
+    `codex exec -s workspace-write -c sandbox_workspace_write.network_access=true`。
+  - **Socket 路径**：直接使用默认路径 `~/.config/dsh-gate/<key>/run/gate.sock`，未使用 `--socket`，也未配置 `transport.path`。**结论：不需要方式 B（迁移 socket 路径）。**
+  - **实测结果**：
+    - `dsh-gate status`：exit `0`，`version: "0.2.0"`，`configured: true`。
+    - `dsh-gate test --scope unit --only <one test class> --agent codex`：exit `0`，2 个测试，0 失败，`TEST SUCCEEDED`，20 秒。
+    - `dsh-gate build --agent codex`：exit `0`，增量构建 2 秒。
+    - `audit.jsonl`：新增 2 条记录，均为 `"agent": "codex"`、`exit: 0`、`envKeys: []`。
+    - 冒烟期间 `<consumer repo>` 工作区没有任何文件改动。
+  - **未覆盖部分**：
+    - 未测试 `sandbox_workspace_write.network_access=false`，尚不确定方式 A（`network_access=true`）是否必须。
+    - 未从 Codex 端测试拒绝路径（`SCOPE_INVALID`、`ONLY_INVALID`、`ACTION_INVALID`）。
+- **接入步骤与排障**：
+  1. 在普通终端完成安装与自检（`./install.sh --root <consumer repo>` 与 `dsh-gate doctor`）。
+  2. 以 `codex exec -s workspace-write -c sandbox_workspace_write.network_access=true` 启动 Codex 并执行 `DSH_GATE_AGENT=codex dsh-gate status`。
+  3. **备选方式 B（仅当更严格沙箱拦截 `~/.config/dsh-gate/` 时使用）**：在 `~/.config/dsh-gate/<key>/config.json` 中配置 `transport.path`（如 `/tmp/dsh-gate-{key}.sock`），重载 LaunchAgent，并在 Codex 中传 `--socket` 或 `DSH_GATE_SOCKET`。移动 socket 路径**不会**放宽 daemon 自身的 Seatbelt 写边界；socket 权限仍为 `0600`，命令模板仍位于 `~/.config/dsh-gate/<key>/config.json`。
   4. **如何判断连通失败（错误信息与退出码）**：
      - 退出码 **`69`** 且 stderr 首行出现 `dsh-gate: cannot reach the daemon for <key>` 即表示客户端无法连接 daemon。继续查看第二行 `dsh-gate: <ERRNO> (unix:<path>)`：
-       - `EPERM` / `EACCES`：Codex 沙箱拦截了 socket 所在路径（`~/.config/dsh-gate`）或 socket `connect()` 调用，应改用方式 B（`--socket /tmp/...`）和/或方式 A（`sandbox_workspace_write.network_access = true`）。
-       - `ENOENT`：daemon 未运行（用 `launchctl print gui/$(id -u)/com.dsh-gate.<key>` 检查），或客户端与 daemon 使用了不同的 socket 路径（对比宿主终端 `dsh-gate status` 中的 `socket` 字段与 `DSH_GATE_SOCKET` / `--socket`）。
-       - `ECONNREFUSED`：socket 文件残留但对应 daemon 进程已退出，需重启 LaunchAgent。
-  5. **实机冒烟核对清单（重装后执行）**：在 Codex 沙箱内实跑 `dsh-gate status`、`dsh-gate build --agent codex` 与一次 `dsh-gate test --scope <scope> --only <filter> --agent codex`，确认 `~/.config/dsh-gate/<key>/audit.jsonl` 出现对应 `"agent": "codex"` 留痕。
+       - `EPERM` / `EACCES`：沙箱拦截了 socket 路径或 `connect()`，请检查 `network_access=true` 或改用方式 B（`--socket /tmp/...`）。
+       - `ENOENT`：daemon 未运行（用 `launchctl print gui/$(id -u)/com.dsh-gate.<key>` 检查），或客户端与 daemon 使用了不同的 socket 路径。
+       - `ECONNREFUSED`：socket 文件残留但对应 daemon 已退出，需重启 LaunchAgent。
+  5. **复现步骤**：在 Codex 沙箱内进入 `<consumer repo>` 依次执行：
+     ```sh
+     dsh-gate status
+     dsh-gate test --scope unit --only <one test class> --agent codex
+     dsh-gate build --agent codex
+     ```
+     随后检查 `~/.config/dsh-gate/<key>/audit.jsonl` 是否新增对应的 `"agent": "codex"` 记录。
+  6. **zsh 退出码提示**：在 `zsh` 下 `${PIPESTATUS[0]}` 是空值；要获取 `dsh-gate` 的真实退出码，不要接管道，或者改用 `$pipestatus[1]`。
 
 ### 5.4 Claude Code、Cursor 及其他 Agent — 通用接口已就绪（实机待验证）
 
@@ -191,7 +207,7 @@ cd <dsh-gate-checkout>
 
 ## 6. 案例：跨端移动项目配置示例（脱敏）
 
-以下示例展示一个同时包含 iOS 与 Android 的多端项目（如 FineCoach，以下路径与包名均为脱敏占位示例，不含任何学员或业务隐私数据）如何仅通过用户侧 `~/.config/dsh-gate/<key>/config.json` 完成配置，而不在 `dsh-gate` 代码或内置模板中引入任何项目硬编码：
+以下示例展示一个同时包含 iOS 与 Android 的多端 `<consumer repo>`（以下路径与包名均为脱敏占位示例，不含任何业务隐私数据）如何仅通过用户侧 `~/.config/dsh-gate/<key>/config.json` 完成配置，而不在 `dsh-gate` 代码或内置模板中引入任何项目硬编码：
 
 - **共享外部锁**：`lock.path` 指向 `{root}/.handoff/locks/host.lock`（`timeoutMs: 2400000`，即 40 分钟），与宿主 iOS / Android 正式门禁共用同一把原子锁。
 - **iOS 测试配置**：

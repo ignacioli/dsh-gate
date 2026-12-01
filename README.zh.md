@@ -64,9 +64,10 @@ dsh-gate run verify
 
 | 客户端 | 当前状态 | 接入方式 |
 |---|---|---|
-| **agy（Antigravity CLI / App）** | **已验证（v0.2.0）** | 仅对 `dsh-gate` 入口做命令前缀级始终允许（不放行底层 `xcodebuild`/`gradlew`）；已完成端到端冒烟（`status`、`doctor` 10/10、`build`、`test --only`、负向拦截与 `audit.jsonl`） |
+| **agy（Antigravity CLI / App）** | **已验证（v0.2.0）** | 仅对 `dsh-gate` 入口做命令前缀级始终允许（不放行底层 `xcodebuild`/`gradlew`）；已完成 A/B/C 三阶段实测（`status`、`doctor` 10/10、`build`、`test --only`、负向拦截与 `audit.jsonl`） |
+| **Codex（Codex CLI 0.172.0）** | **已验证（v0.2.0）** | `codex exec -s workspace-write -c sandbox_workspace_write.network_access=true`，直连默认 socket；已实测 `status`、`build`、`test --only` 与 `audit.jsonl`（未测 `network_access=false` 与拒绝路径） |
 | **dsh（DeepSeek Harness）** | 已验证（保持兼容） | 直接调用；完全兼容 v0.1.0 配置文件 |
-| **Codex / Claude Code / Cursor / 其他** | 通用接口就绪 | 通用 CLI + 可配置 socket 传输 + `--agent` 审计标识；接入说明见 [MANUAL.zh.md](MANUAL.zh.md) 第 5 节 |
+| **Claude Code / Cursor / 其他** | 通用接口就绪 | 通用 CLI + 可配置 socket 传输 + `--agent` 审计标识；接入说明见 [MANUAL.zh.md](MANUAL.zh.md) 第 5 节 |
 
 ## 文档
 
