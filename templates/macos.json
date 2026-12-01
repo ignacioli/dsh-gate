@@ -1,28 +1,61 @@
 {
-  "version": 1,
+  "version": 2,
   "root": "@ROOT@",
   "project": "@PROJECT@",
   "schemes": { "build": "App", "test": "AppTests" },
   "destination": "platform=macOS",
   "derivedDataRoot": "/tmp/dsh-gate",
-  "allowedCwdRoots": ["."],
+  "allowedCwdRoots": [".", ".worktrees", ".agents/worktrees"],
   "writeRoots": ["~/Library/Developer", "~/Library/Caches"],
+  "env": {},
   "steps": {
-    "build": [
-      {
-        "label": "build",
-        "argv": ["/usr/bin/xcodebuild", "build", "-project", "{project}", "-scheme", "{scheme:build}", "-destination", "{destination}", "-derivedDataPath", "{derivedData}", "CODE_SIGNING_ALLOWED=NO"]
-      }
-    ],
-    "test": {
-      "unit": [
+    "build": {
+      "steps": [
         {
-          "label": "test",
-          "argv": ["/usr/bin/xcodebuild", "test", "-project", "{project}", "-scheme", "{scheme:test}", "-destination", "{destination}", "-derivedDataPath", "{derivedData}", "CODE_SIGNING_ALLOWED=NO", "-only-testing:{only}"]
+          "label": "build",
+          "argv": [
+            "/usr/bin/xcodebuild",
+            "build",
+            "-project",
+            "{project}",
+            "-scheme",
+            "{scheme:build}",
+            "-destination",
+            "{destination}",
+            "-derivedDataPath",
+            "{derivedData}",
+            "CODE_SIGNING_ALLOWED=NO"
+          ],
+          "timeoutMs": 900000
         }
       ]
-    }
+    },
+    "test": {
+      "unit": {
+        "steps": [
+          {
+            "label": "test",
+            "argv": [
+              "/usr/bin/xcodebuild",
+              "test",
+              "-project",
+              "{project}",
+              "-scheme",
+              "{scheme:test}",
+              "-destination",
+              "{destination}",
+              "-derivedDataPath",
+              "{derivedData}",
+              "CODE_SIGNING_ALLOWED=NO",
+              "-only-testing:{only}"
+            ],
+            "timeoutMs": 1800000
+          }
+        ]
+      }
+    },
+    "actions": {}
   },
-  "timeoutsMs": { "build": 900000, "test": 1800000 },
+  "timeoutsMs": { "build": 900000, "test": 1800000, "run": 1800000 },
   "testStopOnFirstFailure": false
 }

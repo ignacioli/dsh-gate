@@ -1,38 +1,87 @@
 {
-  "version": 1,
+  "version": 2,
   "root": "@ROOT@",
   "project": "@PROJECT@",
   "schemes": {
-    "build": "FineCoach",
-    "unit": "FineCoachTests",
-    "integration": "FineCoachIntegrationTests"
+    "build": "App",
+    "unit": "AppTests",
+    "integration": "AppIntegrationTests"
   },
   "destination": "@DESTINATION@",
   "derivedDataRoot": "/tmp/dsh-gate",
   "allowedCwdRoots": [".", ".worktrees", ".agents/worktrees"],
   "writeRoots": ["~/Library/Developer", "~/Library/Logs", "~/Library/Caches"],
+  "env": {},
   "steps": {
-    "build": [
-      {
-        "label": "build-for-testing",
-        "argv": ["/usr/bin/xcodebuild", "build-for-testing", "-project", "{project}", "-scheme", "{scheme:build}", "-destination", "{destination}", "-derivedDataPath", "{derivedData}", "OTHER_SWIFT_FLAGS=-disable-sandbox"]
-      }
-    ],
-    "test": {
-      "unit": [
+    "build": {
+      "steps": [
         {
-          "label": "FineCoachTests",
-          "argv": ["/usr/bin/xcodebuild", "test", "-project", "{project}", "-scheme", "{scheme:unit}", "-destination", "{destination}", "-derivedDataPath", "{derivedData}", "OTHER_SWIFT_FLAGS=-disable-sandbox", "-only-testing:{only}"]
-        }
-      ],
-      "integration": [
-        {
-          "label": "FineCoachIntegrationTests",
-          "argv": ["/usr/bin/xcodebuild", "test", "-project", "{project}", "-scheme", "{scheme:integration}", "-destination", "{destination}", "-derivedDataPath", "{derivedData}", "OTHER_SWIFT_FLAGS=-disable-sandbox", "-only-testing:{only}"]
+          "label": "build-for-testing",
+          "argv": [
+            "/usr/bin/xcodebuild",
+            "build-for-testing",
+            "-project",
+            "{project}",
+            "-scheme",
+            "{scheme:build}",
+            "-destination",
+            "{destination}",
+            "-derivedDataPath",
+            "{derivedData}",
+            "OTHER_SWIFT_FLAGS=-disable-sandbox"
+          ],
+          "timeoutMs": 900000
         }
       ]
-    }
+    },
+    "test": {
+      "unit": {
+        "steps": [
+          {
+            "label": "AppTests",
+            "argv": [
+              "/usr/bin/xcodebuild",
+              "test",
+              "-project",
+              "{project}",
+              "-scheme",
+              "{scheme:unit}",
+              "-destination",
+              "{destination}",
+              "-derivedDataPath",
+              "{derivedData}",
+              "OTHER_SWIFT_FLAGS=-disable-sandbox",
+              "-only-testing:{only}"
+            ],
+            "timeoutMs": 1800000
+          }
+        ]
+      },
+      "integration": {
+        "steps": [
+          {
+            "label": "AppIntegrationTests",
+            "argv": [
+              "/usr/bin/xcodebuild",
+              "test",
+              "-project",
+              "{project}",
+              "-scheme",
+              "{scheme:integration}",
+              "-destination",
+              "{destination}",
+              "-derivedDataPath",
+              "{derivedData}",
+              "OTHER_SWIFT_FLAGS=-disable-sandbox",
+              "-only-testing:{only}"
+            ],
+            "timeoutMs": 1800000
+          }
+        ]
+      }
+    },
+    "actions": {}
   },
-  "timeoutsMs": { "build": 900000, "test": 1800000 },
+  "timeoutsMs": { "build": 900000, "test": 1800000, "run": 1800000 },
   "testStopOnFirstFailure": false
 }

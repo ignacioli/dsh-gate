@@ -1,25 +1,40 @@
 {
-  "version": 1,
+  "version": 2,
   "root": "@ROOT@",
+  "workdir": "@WORKDIR@",
   "derivedDataRoot": "/tmp/dsh-gate",
-  "allowedCwdRoots": ["."],
+  "allowedCwdRoots": [".", ".worktrees", ".agents/worktrees"],
   "writeRoots": ["~/.gradle", "~/.android", "~/Library/Android", "~/Library/Caches"],
+  "env": {},
   "steps": {
-    "build": [
-      {
-        "label": "assembleDebug",
-        "argv": ["{workspace}/gradlew", "assembleDebug", "--console=plain", "--no-daemon"]
-      }
-    ],
-    "test": {
-      "unit": [
+    "build": {
+      "steps": [
         {
-          "label": "testDebugUnitTest",
-          "argv": ["{workspace}/gradlew", "testDebugUnitTest", "--console=plain", "--no-daemon", "--tests", "{only}"]
+          "label": "assembleDebug",
+          "argv": ["{workdir}/gradlew", "assembleDebug", "--console=plain", "--no-daemon"],
+          "timeoutMs": 1200000
         }
       ]
-    }
+    },
+    "test": {
+      "unit": {
+        "steps": [
+          {
+            "label": "testDebugUnitTest",
+            "argv": [
+              "{workdir}/gradlew",
+              "testDebugUnitTest",
+              "--console=plain",
+              "--no-daemon",
+              ["--tests", "{only}"]
+            ],
+            "timeoutMs": 1800000
+          }
+        ]
+      }
+    },
+    "actions": {}
   },
-  "timeoutsMs": { "build": 1200000, "test": 1800000 },
+  "timeoutsMs": { "build": 1200000, "test": 1800000, "run": 1800000 },
   "testStopOnFirstFailure": false
 }
