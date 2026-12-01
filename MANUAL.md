@@ -161,20 +161,23 @@ Security invariant across all clients: **allow only the `dsh-gate` entrypoint**,
 `xcodebuild`, `gradlew`, or host lock overrides. The daemon's Seatbelt boundary, immutable config in
 `~/.config/dsh-gate/`, and `audit.jsonl` remain the enforcement layer.
 
-### 5.1 Antigravity (`agy` CLI / App) — primary target
+### 5.1 Antigravity (`agy` CLI / App) — verified (v0.2.0)
 
-- **Sandbox posture:** Runs commands in a restricted sandbox (no network by default, restricted
-  writes outside workspace).
-- **Recommended setup:**
+- **Observed sandbox posture:** Under Antigravity's default sandbox, invoking `dsh-gate` installed
+  outside the active workspace (e.g. `~/.local/bin/dsh-gate`) is blocked with exit code `127`
+  (`zsh:1: operation not permitted: dsh-gate`).
+- **Verified setup:**
   1. Install and verify the project daemon from a normal Terminal (`./install.sh --root ...` and
      `dsh-gate doctor`).
-  2. In Antigravity, grant command-prefix approval for `dsh-gate` (do **not** approve `xcodebuild`
-     or `gradlew` directly).
-  3. Optionally pass `--agent agy` (or export `DSH_GATE_AGENT=agy`) so `audit.jsonl` tags runs with
-     `"agent": "agy"`.
-  4. If a stricter sandbox profile cannot reach `~/.config/dsh-gate/<key>/run/gate.sock`, configure
-     `transport.path` in `config.json` to an accessible local socket path (for example
-     `/tmp/dsh-gate-{key}.sock`) and set `DSH_GATE_SOCKET` (or `--socket`) on the client.
+  2. In Antigravity, grant command-prefix approval ("Always Allow") for **`dsh-gate` only** (never
+     approve raw `xcodebuild` or `gradlew`). The daemon's own Seatbelt profile and user-owned
+     `~/.config/dsh-gate/<key>/config.json` continue to enforce the write boundary.
+  3. Pass `--agent agy` (or export `DSH_GATE_AGENT=agy`) so `audit.jsonl` tags every run and
+     rejection with `"agent": "agy"`.
+  4. Verified end-to-end on v0.2.0 (`status`, `doctor` 10/10 including `write-outside-denied`,
+     `build`, filtered `test --scope unit --only ...`, and `SCOPE_INVALID` / `ONLY_INVALID` /
+     `ACTION_INVALID` rejections); see [DESIGN.md](DESIGN.md) section 7 for the full test plan and
+     measured record.
 - **Role boundary:** Use `dsh-gate` for deterministic builds, unit tests, and approved actions; use
   Antigravity's native Android tools (`android layout`, `android screen`, `adb`, Device Hub, Compose
   Preview) for interactive emulator debugging and UI inspection.

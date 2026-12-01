@@ -125,3 +125,29 @@
 ## 6. 向后兼容性
 
 所有 v0.1.0 配置文件（`steps.build` 与 `steps.test.<scope>` 为简单步骤数组、无 v0.2.0 新增字段）均无需修改即可直接运行。
+
+## 7. 端到端测试方案与实测记录（v0.2.0，2026-12-01）
+
+### 7.1 端到端测试方案
+
+1. **离线自测套件（`./selftest.sh`）**：使用隔离临时 git 仓库 + worktree + 真实 `/usr/bin/sandbox-exec` 覆盖全部 v0.2.0 能力（Android `workdir`、条件参数组 `["--tests", "{only}"]`、受控 `env` 与审计脱敏、`--only` 白名单、`run <action>` 最小权限 `writeRoots`、`preSteps` + 0 测试重跑与真实失败不重跑、外部 `mkdir` 锁超时/归属/回滚、每步进程组超时、`writeRoots`/`workdir` 安全护栏、自定义 socket 传输、v0.1.0 向后兼容，以及源码/模板零项目硬编码扫描）。
+2. **阶段 A（Agent 默认沙箱基线探测）**：在不绕过沙箱的前提下直接执行 `dsh-gate status` / `test` / `build`，确认默认沙箱是否拦截 CLI 入口或 socket。
+3. **阶段 B（`agy` 命令前缀级放行冒烟）**：仅放行 `dsh-gate` 单一入口（绝不放行原始 `xcodebuild`/`gradlew`），在真实项目 worktree 内依次运行 `status`、`doctor`、带 `--only` 的 `test --scope unit --agent agy` 与 `build --agent agy`。
+4. **阶段 C（负向拒绝与审计核验）**：带 `--agent agy` 触发 `SCOPE_INVALID`、`ONLY_INVALID`、`ACTION_INVALID`，并检查 `dsh-gate audit --json` 确认退出码、`"agent": "agy"` 标识与 `envKeys` 脱敏。
+
+### 7.2 实测结果
+
+测试环境：macOS、Node v26.13.1、git 2.56.0、Xcode iOS Simulator SDK 27.2、`dsh-gate` v0.2.0。
+
+| 阶段 / 项 | 命令 / 用例 | 退出码 | 实测结果 |
+|---|---|---:|---|
+| 离线自测 | `./selftest.sh` | `0` | **13/13 PASS**（含真实 `sandbox-exec` `write-outside-denied`、`env` 脱敏、外部锁归属/回滚、Android `workdir` 与条件 `--tests`） |
+| 阶段 A（`agy` 默认沙箱） | 未放行直接执行 `dsh-gate status` / `test` / `build` | `127` | 被默认沙箱拦截：`zsh:1: operation not permitted: dsh-gate`（证实需对 `dsh-gate` 做前缀级始终允许） |
+| 阶段 B（`agy` 前缀放行） | `dsh-gate status` | `0` | `version: "0.2.0"`，worktree 正确解析到主 checkout key |
+| 阶段 B（`agy` 前缀放行） | `dsh-gate doctor` | `0` | **10/10 PASS**（`config-file`、`transport`、`root-match`、`capabilities`、`plan-validation`、`steps`、`workdirs`、`commands`、`write-outside-denied`、`simulator`） |
+| 阶段 B（`agy` 前缀放行） | `dsh-gate test --scope unit --only <Suite>/<Class> --agent agy` | `0` | `Executed 2 tests, with 0 failures`，`** TEST SUCCEEDED **`（41s） |
+| 阶段 B（`agy` 前缀放行） | `dsh-gate build --agent agy` | `0` | `** TEST BUILD SUCCEEDED **`（增量 2s） |
+| 阶段 C（负向拦截） | `test --scope __invalid__`、`test --only -evil`、`run __unknown__` | `2` | 分别拒绝为 `SCOPE_INVALID`、`ONLY_INVALID`、`ACTION_INVALID` |
+| 阶段 C（审计核验） | `dsh-gate audit --lines 6 --json` | `0` | 阶段 B 执行与阶段 C 拒绝全部留痕，含 `"agent": "agy"`、`steps`、`durationMs`、`envKeys` |
+
+> 说明：真实 Android Gradle 项目的线上配置冒烟与 Codex 全套多命令冒烟待具体项目重装配置后补充；Android 的 `workdir`、`env`、`java-home`、条件参数组 `["--tests", "{only}"]` 与 `--only` 前缀白名单已在 `./selftest.sh` 中端到端验证通过。

@@ -64,9 +64,9 @@ dsh-gate run verify
 
 | 客户端 | 当前状态 | 接入方式 |
 |---|---|---|
-| **agy（Antigravity CLI / App）** | 本轮重点支持（v0.2.0） | 仅对 `dsh-gate` 入口做命令前缀级始终允许（不放行底层 `xcodebuild`/`gradlew`）；可选 `DSH_GATE_AGENT=agy` 与自定义 `transport.path` |
+| **agy（Antigravity CLI / App）** | **已验证（v0.2.0）** | 仅对 `dsh-gate` 入口做命令前缀级始终允许（不放行底层 `xcodebuild`/`gradlew`）；已完成端到端冒烟（`status`、`doctor` 10/10、`build`、`test --only`、负向拦截与 `audit.jsonl`） |
 | **dsh（DeepSeek Harness）** | 已验证（保持兼容） | 直接调用；完全兼容 v0.1.0 配置文件 |
-| **Codex / Claude Code / Cursor / 其他** | 待实机验证 | 通用 CLI + 可配置 socket 传输 + `--agent` 审计标识已预留；各宿主沙箱实测待后续核实 |
+| **Codex / Claude Code / Cursor / 其他** | 通用接口就绪 | 通用 CLI + 可配置 socket 传输 + `--agent` 审计标识；接入说明见 [MANUAL.zh.md](MANUAL.zh.md) 第 5 节 |
 
 ## 文档
 

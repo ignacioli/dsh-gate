@@ -165,3 +165,43 @@ Exit codes: mirrored command code; `2` rejected; `64` usage; `68` not git; `69` 
 
 All v0.1.0 configs (where `steps.build` and `steps.test.<scope>` are plain step arrays and new v0.2.0
 fields are absent) continue to work without modification.
+
+## 7. Verification plan and measured record (v0.2.0, 2026-12-01)
+
+### 7.1 End-to-end verification plan
+
+1. **Offline self-test suite (`./selftest.sh`):** Isolated temporary git repository + worktree +
+   real `/usr/bin/sandbox-exec` verification covering all v0.2.0 features (Android `workdir`,
+   conditional `["--tests", "{only}"]`, controlled `env` + audit redaction, `--only` allowlist,
+   `run <action>` least-privilege `writeRoots`, `preSteps` + zero-test retry vs. real-failure
+   no-retry, external `mkdir` lock timeout/ownership/rollback, per-step process-group timeout,
+   `writeRoots`/`workdir` security guards, custom socket transport, v0.1.0 backward compatibility,
+   and zero project-specific strings in code/templates).
+2. **Stage A (default agent sandbox baseline):** Run `dsh-gate status`, `test`, and `build` without
+   sandbox bypass to observe whether the agent's default sandbox blocks the CLI binary or socket.
+3. **Stage B (`agy` prefix-allow smoke):** Allow only the `dsh-gate` entrypoint (never raw
+   `xcodebuild`/`gradlew`) and run `status`, `doctor`, filtered `test --scope unit --only ... --agent agy`,
+   and `build --agent agy` from a project worktree.
+4. **Stage C (negative rejections & audit check):** Trigger `SCOPE_INVALID`, `ONLY_INVALID`, and
+   `ACTION_INVALID` with `--agent agy`, and inspect `dsh-gate audit --json` to confirm exit codes,
+   `"agent": "agy"` tagging, and redacted `envKeys`.
+
+### 7.2 Measured results
+
+Environment: macOS, Node v26.13.1, git 2.56.0, Xcode iOS Simulator SDK 27.2, `dsh-gate` v0.2.0.
+
+| Stage / Check | Command / Case | Exit | Result |
+|---|---|---:|---|
+| Offline suite | `./selftest.sh` | `0` | **13/13 PASS** (including real `sandbox-exec` `write-outside-denied`, `env` redaction, lock ownership/rollback, Android `workdir` & conditional `--tests`) |
+| Stage A (`agy` default sandbox) | `dsh-gate status` / `test` / `build` (without prefix bypass) | `127` | Blocked by default sandbox: `zsh:1: operation not permitted: dsh-gate` (confirms prefix-allow on `dsh-gate` is required) |
+| Stage B (`agy` prefix-allow) | `dsh-gate status` | `0` | `version: "0.2.0"`, worktree resolved to primary checkout key |
+| Stage B (`agy` prefix-allow) | `dsh-gate doctor` | `0` | **10/10 PASS** (`config-file`, `transport`, `root-match`, `capabilities`, `plan-validation`, `steps`, `workdirs`, `commands`, `write-outside-denied`, `simulator`) |
+| Stage B (`agy` prefix-allow) | `dsh-gate test --scope unit --only <Suite>/<Class> --agent agy` | `0` | `Executed 2 tests, with 0 failures`, `** TEST SUCCEEDED **` (41s) |
+| Stage B (`agy` prefix-allow) | `dsh-gate build --agent agy` | `0` | `** TEST BUILD SUCCEEDED **` (2s incremental) |
+| Stage C (rejections) | `test --scope __invalid__`, `test --only -evil`, `run __unknown__` | `2` | Rejected as `SCOPE_INVALID`, `ONLY_INVALID`, `ACTION_INVALID` |
+| Stage C (audit) | `dsh-gate audit --lines 6 --json` | `0` | All Stage B runs and Stage C rejections recorded with `"agent": "agy"`, `steps`, `durationMs`, and `envKeys` |
+
+> Note: Real-project Android Gradle smoke on a live Android config and full Codex multi-command
+> smoke remain tracked for post-reinstall project onboarding; Android `workdir`, `env`,
+> `java-home`, conditional `["--tests", "{only}"]`, and `--only` prefix allowlists are verified in
+> `./selftest.sh`.

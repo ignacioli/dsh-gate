@@ -87,9 +87,9 @@ Or run a live check against an installed project:
 
 | Client | Status | Integration approach |
 |---|---|---|
-| **agy (Antigravity CLI / App)** | Primary focus (v0.2.0) | Prefix-allow `dsh-gate` only (never raw `xcodebuild`/`gradlew`); optional `DSH_GATE_AGENT=agy` and custom `transport.path` |
+| **agy (Antigravity CLI / App)** | **Verified (v0.2.0)** | Prefix-allow `dsh-gate` only (never raw `xcodebuild`/`gradlew`); verified end-to-end (`status`, `doctor` 10/10, `build`, `test --only`, rejections, `audit.jsonl`) |
 | **dsh (DeepSeek Harness)** | Verified (compatible) | Direct invocation; v0.1.0 configs remain fully supported |
-| **Codex / Claude Code / Cursor / others** | Pending verification | Universal CLI + configurable socket transport + `--agent` audit tag ready; host-specific sandbox verification TBD |
+| **Codex / Claude Code / Cursor / others** | Generic interface ready | Universal CLI + configurable socket transport + `--agent` audit tag; see [MANUAL.md](MANUAL.md) section 5 |
 
 ## Documentation
 
