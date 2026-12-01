@@ -163,31 +163,38 @@ Security invariant across all clients: **allow only the `dsh-gate` entrypoint**,
 
 ### 5.1 Antigravity (`agy` CLI / App) — verified (v0.2.0)
 
-- **Default sandbox behavior (Stage A — deterministic):** Under Antigravity's default sandbox
-  (`BypassSandbox: false`), invoking `dsh-gate status`, `dsh-gate test`, and `dsh-gate build`
-  consistently fails with exit code `127` and `zsh:1: operation not permitted: dsh-gate`. Requests
-  never reach the daemon.
-- **Verified integration (Stage B — prefix-allow `dsh-gate` only):**
+- **Verified integration (prefix-allow `dsh-gate` only):**
   1. Install and verify the project daemon from a normal Terminal (`./install.sh --root <consumer repo>`
      and `dsh-gate doctor`).
   2. In Antigravity, grant command-prefix approval ("Always Allow") for **`dsh-gate` only** — never
      approve raw `xcodebuild` or `gradlew`. The daemon's Seatbelt profile and user-owned
      `~/.config/dsh-gate/<key>/config.json` continue to enforce the write boundary.
   3. Pass `--agent agy` (or export `DSH_GATE_AGENT=agy`) so `audit.jsonl` records `"agent": "agy"`.
-- **Measured three-stage verification (2026-12-01, under `dsh-gate` prefix-allow only):**
-  - **Stage A (default sandbox, `BypassSandbox: false`):** `status`, `test`, and `build` all exited
-    `127` (`operation not permitted: dsh-gate`); no request reached the daemon.
+- **Measured three-stage verification (2026-12-01):**
+  - **Stage A (default sandbox, `BypassSandbox: false`):** `status`, `test`, and `build` all
+    consistently exited `127` (`zsh:1: operation not permitted: dsh-gate`); no request reached the
+    daemon.
   - **Stage B (prefix-allow `dsh-gate` only):**
     - `dsh-gate status`: exit `0` (`version: "0.2.0"`).
     - `dsh-gate doctor`: exit `0`, **10/10 PASS** (including `write-outside-denied`).
     - `dsh-gate test --scope unit --only <one test class> --agent agy`: exit `0`, 2 tests executed,
       0 failures (`TEST SUCCEEDED`), 41s.
     - `dsh-gate build --agent agy`: exit `0`, incremental build 2s (`TEST BUILD SUCCEEDED`).
-  - **Stage C (negative rejections):** Three invalid requests all exited `2` with rejection codes
-    `SCOPE_INVALID`, `ONLY_INVALID`, and `ACTION_INVALID`.
+  - **Stage C (negative rejections, prefix-allow `dsh-gate` only):** Three invalid requests all
+    exited `2` with rejection codes `SCOPE_INVALID`, `ONLY_INVALID`, and `ACTION_INVALID`.
   - **Audit trail:** All 5 entries carry `"agent": "agy"`. The 2 successful execution entries
     include `"envKeys": []`; the 3 rejected entries omit `envKeys` because they are rejected before
     step execution.
+  - **Not yet covered:**
+    - This smoke run was initiated from an Agy chat whose active workspace was the `dsh-gate`
+      repository, targeting `<consumer repo>` via `cwd`. The day-to-day workflow where Agy works
+      directly inside `<consumer repo>` and calls `dsh-gate` has not yet been tested.
+    - Whether commands approved via prefix "Always Allow" execute outside Agy's sandbox has not been
+      independently confirmed.
+    - Whether prefix approval could also match chained shell commands such as
+      `dsh-gate status; <other command>` has not been confirmed.
+    - Only passing tests were exercised; non-zero exit codes and failure output propagation for a
+      failing test have not yet been verified through Agy.
   - See [DESIGN.md](DESIGN.md) section 7 for the full side-by-side record.
 - **Role boundary:** Use `dsh-gate` for deterministic builds, unit tests, and approved actions; use
   Antigravity's native Android tools (`android layout`, `android screen`, `adb`, Device Hub, Compose
@@ -261,7 +268,7 @@ Security invariant across all clients: **allow only the `dsh-gate` entrypoint**,
 
 ## 6. Case study: Multi-platform mobile monorepo (example config)
 
-The following anonymized example shows how a real iOS + Android `<consumer repo>` (using
+The following anonymized example shows how a real iOS + Android project (such as FineCoach, using
 placeholder paths and fictional identifiers) configures `~/.config/dsh-gate/<key>/config.json`
 without putting any project-specific values into `dsh-gate` itself:
 

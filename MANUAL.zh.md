@@ -141,20 +141,24 @@ cd <dsh-gate-checkout>
 
 ### 5.1 Antigravity（`agy` CLI / App）— 已验证（v0.2.0）
 
-- **阶段 A（默认沙箱 `BypassSandbox: false`，必然发生）**：在 Antigravity 默认沙箱下，`dsh-gate status`、`dsh-gate test`、`dsh-gate build` 均必然返回退出码 `127`，报错 `zsh:1: operation not permitted: dsh-gate`，请求不会到达 daemon。
-- **阶段 B（已验证的接入方式：仅对 `dsh-gate` 前缀配置 Always Allow）**：
+- **已验证的接入方式（仅对 `dsh-gate` 前缀配置 Always Allow）**：
   1. 在普通终端完成安装与自检（`./install.sh --root <consumer repo>` 与 `dsh-gate doctor`）。
   2. 在 Antigravity 中**只对 `dsh-gate` 前缀配置「始终允许（Always Allow）」**，不放行 `xcodebuild` 和 `gradlew`。写边界仍由 daemon 侧 Seatbelt 与用户持有的 `~/.config/dsh-gate/<key>/config.json` 强制执行。
   3. 传入 `--agent agy`（或设置 `DSH_GATE_AGENT=agy`），让 `audit.jsonl` 记录 `"agent": "agy"`。
-- **三阶段实测结果（2026-12-01，基于「仅放行 `dsh-gate` 前缀」设置验证）**：
-  - **阶段 A（默认沙箱 `BypassSandbox: false`）**：`status`、`test`、`build` 均退出 `127`（`operation not permitted: dsh-gate`），请求未到达 daemon。
+- **三阶段实测结果（2026-12-01）**：
+  - **阶段 A（默认沙箱 `BypassSandbox: false`）**：`status`、`test`、`build` 均必然退出 `127`（`zsh:1: operation not permitted: dsh-gate`），请求未到达 daemon。
   - **阶段 B（仅放行 `dsh-gate` 前缀）**：
     - `dsh-gate status`：退出 `0`（`version: "0.2.0"`）。
     - `dsh-gate doctor`：退出 `0`，**10/10 通过**（含 `write-outside-denied`）。
     - `dsh-gate test --scope unit --only <one test class> --agent agy`：退出 `0`，跑了 2 个测试，0 失败（`TEST SUCCEEDED`），耗时 41 秒。
     - `dsh-gate build --agent agy`：退出 `0`，增量构建 2 秒通过（`TEST BUILD SUCCEEDED`）。
-  - **阶段 C（负向拒绝）**：三种非法请求均以退出码 `2` 被拒，拒绝码分别为 `SCOPE_INVALID`、`ONLY_INVALID`、`ACTION_INVALID`。
+  - **阶段 C（负向拒绝，仅放行 `dsh-gate` 前缀）**：三种非法请求均以退出码 `2` 被拒，拒绝码分别为 `SCOPE_INVALID`、`ONLY_INVALID`、`ACTION_INVALID`。
   - **审计记录**：共 5 条记录，均带 `"agent": "agy"`；其中 2 条成功记录包含 `"envKeys": []`，3 条被拒记录不含 `envKeys`（请求在执行前即被拒绝）。
+  - **未覆盖部分**：
+    - 这次冒烟是在以 `dsh-gate` 仓库为工作区的 Agy chat 里发起的，命令通过 `cwd` 指向 `<consumer repo>`；「Agy 直接在使用方仓库里工作再调用 `dsh-gate`」这一日常场景尚未实测。
+    - 前缀放行（Always Allow）的命令是否在 Agy 沙箱之外执行，尚未确认。
+    - 前缀规则是否会连带放行 `dsh-gate status; <其他命令>` 这类拼接命令，尚未确认。
+    - 本次只跑了本来就会通过的测试，尚未验证测试失败时非 `0` 退出码与失败信息能否正确回传。
   - 完整三方对照记录见 [DESIGN.zh.md](DESIGN.zh.md) 第 7 节。
 - **分工边界**：`dsh-gate` 负责确定性的构建、自动化测试与受控能力自查；交互式模拟器调试、UI 感知与预览（`android layout`、`android screen`、`adb`、Device Hub、Compose Preview）继续走 Antigravity 自带的 Android 插件能力。
 
@@ -207,7 +211,7 @@ cd <dsh-gate-checkout>
 
 ## 6. 案例：跨端移动项目配置示例（脱敏）
 
-以下示例展示一个同时包含 iOS 与 Android 的多端 `<consumer repo>`（以下路径与包名均为脱敏占位示例，不含任何业务隐私数据）如何仅通过用户侧 `~/.config/dsh-gate/<key>/config.json` 完成配置，而不在 `dsh-gate` 代码或内置模板中引入任何项目硬编码：
+以下示例展示一个同时包含 iOS 与 Android 的多端项目（如 FineCoach，以下路径与包名均为脱敏占位示例，不含任何学员或业务隐私数据）如何仅通过用户侧 `~/.config/dsh-gate/<key>/config.json` 完成配置，而不在 `dsh-gate` 代码或内置模板中引入任何项目硬编码：
 
 - **共享外部锁**：`lock.path` 指向 `{root}/.handoff/locks/host.lock`（`timeoutMs: 2400000`，即 40 分钟），与宿主 iOS / Android 正式门禁共用同一把原子锁。
 - **iOS 测试配置**：
