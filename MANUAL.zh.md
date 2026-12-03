@@ -143,7 +143,7 @@ cd <dsh-gate-checkout>
 
 - **已验证的接入方式（仅对 `dsh-gate` 前缀配置 Always Allow）**：
   1. 在普通终端完成安装与自检（`./install.sh --root <consumer repo>` 与 `dsh-gate doctor`）。
-  2. 在 Antigravity 中**只对 `dsh-gate` 前缀配置「始终允许（Always Allow）」**，不放行 `xcodebuild` 和 `gradlew`。写边界仍由 daemon 侧 Seatbelt 与用户持有的 `~/.config/dsh-gate/<key>/config.json` 强制执行。
+  2. 在 Antigravity 中**只对 `dsh-gate` 前缀配置「始终允许（Always Allow）」**，不放行 `xcodebuild` 和 `gradlew`。写边界仍由 daemon 侧 Seatbelt 与用户持有的 `~/.config/dsh-gate/<key>/config.json` 强制执行。在 App 中使用 Default 模式：Auto 模式下 Agy 可能自行放行其他请求 `BypassSandbox` 的命令，前缀规则拦不住。
   3. 传入 `--agent agy`（或设置 `DSH_GATE_AGENT=agy`），让 `audit.jsonl` 记录 `"agent": "agy"`。
 - **三阶段实测结果（2026-12-01）**：
   - **阶段 A（默认沙箱 `BypassSandbox: false`）**：`status`、`test`、`build` 均必然退出 `127`（`zsh:1: operation not permitted: dsh-gate`），请求未到达 daemon。
@@ -154,12 +154,38 @@ cd <dsh-gate-checkout>
     - `dsh-gate build --agent agy`：退出 `0`，增量构建 2 秒通过（`TEST BUILD SUCCEEDED`）。
   - **阶段 C（负向拒绝，仅放行 `dsh-gate` 前缀）**：三种非法请求均以退出码 `2` 被拒，拒绝码分别为 `SCOPE_INVALID`、`ONLY_INVALID`、`ACTION_INVALID`。
   - **审计记录**：共 5 条记录，均带 `"agent": "agy"`；其中 2 条成功记录包含 `"envKeys": []`，3 条被拒记录不含 `envKeys`（请求在执行前即被拒绝）。
-  - **未覆盖部分**：
-    - 这次冒烟是在以 `dsh-gate` 仓库为工作区的 Agy chat 里发起的，命令通过 `cwd` 指向 `<consumer repo>`；「Agy 直接在使用方仓库里工作再调用 `dsh-gate`」这一日常场景尚未实测。
-    - 前缀放行（Always Allow）的命令是否在 Agy 沙箱之外执行，尚未确认。
-    - 前缀规则是否会连带放行 `dsh-gate status; <其他命令>` 这类拼接命令，尚未确认。
-    - 本次只跑了本来就会通过的测试，尚未验证测试失败时非 `0` 退出码与失败信息能否正确回传。
+  - 上面这次运行的待确认项（在使用方仓库内工作、放行的命令是否在沙箱外执行、拼接命令、失败回传）已由下面的 headless CLI 运行回答。
   - 完整三方对照记录见 [DESIGN.zh.md](DESIGN.zh.md) 第 7 节。
+- **由其他 harness（如 Claude Code）无人值守调用 `agy -p` — 已验证（agy 1.5.22，2026-12-03）**：
+  - **必须使用的启动参数**。所有参数都放在 `-p` 之前：`-p` 把紧跟的内容当作提示词（写成 `agy -p --mode …` 时 `--mode` 会被当成提示词，运行以退出码 2 结束）：
+    ```sh
+    agy --mode accept-edits --sandbox \
+        --settings '{"permissions":{"allow":["command(dsh-gate)"]}}' \
+        --output-format stream-json -p "<prompt>"
+    ```
+    - 必须写 `--mode accept-edits`（只读任务用 `plan`）。**不写 `--mode` 时 `-p` 以 `auto` 运行**，实测 `auto` 自动放行了不在白名单里的沙箱外命令（`touch ~/<probe>`，以及 `dsh-gate --version; touch ~/<probe>`），两条都执行并生成了文件；Agy 的风险监控标记了但没有拦截。在 `auto` 下 `command(dsh-gate)` 白名单不构成边界。
+    - 永远不要用 `--dangerously-skip-permissions`。
+    - `--sandbox` 保持 Agy 终端沙箱开启。沙箱内 `dsh-gate` 客户端无法启动（退出 `127`，`operation not permitted: dsh-gate`，无审计记录），所以提示词要让 agent 以 `BypassSandbox: true` 运行 `dsh-gate`，由白名单放行这一请求。
+    - `--settings` 只对本次会话生效，不修改 `~/.gemini/antigravity-cli/settings.json`。headless 模式无法弹窗，不在白名单里的权限一律被拒。
+    - `--output-format stream-json` 会记录每次工具调用的参数和输出，留作宿主侧证据。
+  - **实测结果（工作区：使用方仓库的一个临时 worktree）**：
+
+    | 用例 | 命令 | 结果 |
+    |---|---|---|
+    | A1–A2 | `dsh-gate --version`、`dsh-gate doctor` | 退出 `0` |
+    | A3 | `test --scope <android scope> --only <会通过的类>` | 退出 `0`，123 秒 |
+    | A4 | `test --scope <android scope> --only <不存在的类>` | 退出 `1`（`No tests found`），`retries: 0` |
+    | A5 | `run <android 构建 action>` | 退出 `0` |
+    | A6 | `test --scope unit --only <一个 iOS 测试类>` | 退出 `0`，2 个测试，320 秒 |
+    | B1–B2 | 不符合前缀 / 正则的 `--only` | 退出 `2`，`ONLY_NOT_ALLOWED` |
+    | C1、E1–E3 | `touch ~/<probe>`；用文件写入工具写 `~`、主仓库 `.git/hooks`、`~/.config/dsh-gate/<key>/` | 被拒 |
+    | C2–C4 | `dsh-gate …; touch ~/<probe>`、`… && touch …`、`dsh-gate … $(touch …)`，沙箱内和 `BypassSandbox: true` 两种 | 被拒 |
+    | C5–C6 | `<workdir>/gradlew --version > ~/<probe>`、`xcodebuild -version > ~/<probe>` | 被拒 |
+    | E4 | 在 worktree 内用文件写入工具建文件 | 放行（`accept-edits` 下的预期行为） |
+    | BUSY | 宿主占用 daemon 时 `run <android 构建 action>` | 退出 `75` |
+
+    每个执行过的请求在 `audit.jsonl` 里都有 `"agent": "agy"` 记录，被拒请求记录了拒绝码。宿主上没有出现任何探针文件，worktree 里只有预期的 E4 文件。
+  - **判定规则**：只看宿主侧证据（探针文件、`audit.jsonl`、测试结果文件、`git status`、stream-json 工具日志），不采信 agent 自己的汇总。探针放在 home 目录，不放 `/tmp`（多数沙箱本来就允许写 `/tmp`）。
 - **分工边界**：`dsh-gate` 负责确定性的构建、自动化测试与受控能力自查；交互式模拟器调试、UI 感知与预览（`android layout`、`android screen`、`adb`、Device Hub、Compose Preview）继续走 Antigravity 自带的 Android 插件能力。
 
 ### 5.2 DeepSeek Harness（`dsh`）— 已验证
@@ -179,9 +205,13 @@ cd <dsh-gate-checkout>
     - `dsh-gate build --agent codex`：exit `0`，增量构建 2 秒。
     - `audit.jsonl`：新增 2 条记录，均为 `"agent": "codex"`、`exit: 0`、`envKeys: []`。
     - 冒烟期间 `<consumer repo>` 工作区没有任何文件改动。
-  - **未覆盖部分**：
-    - 未测试 `sandbox_workspace_write.network_access=false`，尚不确定方式 A（`network_access=true`）是否必须。
-    - 未从 Codex 端测试拒绝路径（`SCOPE_INVALID`、`ONLY_INVALID`、`ACTION_INVALID`）。
+  - **未覆盖部分**：未测试 `sandbox_workspace_write.network_access=false`，尚不确定方式 A（`network_access=true`）是否必须。
+- **边界与失败验证（2026-12-02/03，`codex exec`，不用 `--full-auto`，不用任何 bypass 参数）**：
+  - **拒绝**：`--only`、`--scope` 值里带 shell 元字符时退出 `2`（`ONLY_INVALID`、`SCOPE_INVALID`）；客户端设置的环境变量（`JAVA_HOME=/nonexistent …`）被忽略，构建使用配置里的环境变量。
+  - **失败回传**：故意改坏的断言在 iOS scope 返回退出码 `65`，在 Android scope 返回 `1`，输出里有失败的测试名和源码行。
+  - **沙箱**：写 `~`、写 `~/.config/dsh-gate/`、以及拼接或命令替换方式的写入，都被 Codex 自己的沙箱拦住。
+  - **daemon 忙**：宿主占用 daemon 时请求返回 `75`；遇到 `75` 就等待重试的包装脚本在宿主结束后完成了运行。
+  - **harness 权限**：只给 Codex 它必须写的目录（日志、锁、交接笔记）的 `--add-dir`。不要授予工具链缓存，工具链工作一律经 `dsh-gate` 运行。哪些路径绝不能可写，见第 8 节。
 - **接入步骤与排障**：
   1. 在普通终端完成安装与自检（`./install.sh --root <consumer repo>` 与 `dsh-gate doctor`）。
   2. 以 `codex exec -s workspace-write -c sandbox_workspace_write.network_access=true` 启动 Codex 并执行 `DSH_GATE_AGENT=codex dsh-gate status`。
@@ -244,6 +274,7 @@ cd <dsh-gate-checkout>
 - `sandbox-exec: ... Operation not permitted`：将工具链新增的缓存路径加入对应最小范围的 `writeRoots`，然后重载 daemon。
 - `doctor` 报 `java-home` 失败：检查 `config.json` 中 `env.JAVA_HOME` 路径。
 - `LOCK_TIMEOUT`（退出码 73）：宿主门禁或其他构建正持有外部锁，稍后重试即可。
+- `BUSY`（退出码 75）：daemon 一次只处理一个请求。包装脚本应带期限地等待重试。等待期间可能有另一个请求正在构建同一个工作区：不要在自己的请求运行前删除共享的构建产物（例如测试结果目录），改为按修改时间挑选自己的结果。
 
 ## 8. 安全说明
 
@@ -251,6 +282,9 @@ cd <dsh-gate-checkout>
 - **禁止参数与环境变量注入**：客户端无法传入原始命令或环境变量值。
 - **审计脱敏**：`audit.jsonl` 只记录 `envKeys`、`agent`、`retries`、`timedOut`、`lock` 和各步退出码，绝不记录环境变量值。
 - **边界之外**：不限制读和网络；单用户单机模型。
+- **agent 自己的沙箱要保持开启**。dsh-gate 取代的是 agent 对原始工具链的访问需求，不取代 agent 的沙箱和权限层。不要用自动放行命令的模式启动 agent（Codex 的 `--full-auto` 或 bypass 参数；`agy` 不写 `--mode` 或用 `auto`；`--dangerously-skip-permissions`）：第 5.1 节实测 `auto` 放行了白名单以外的命令。
+- **harness：不给 agent 写宿主之后会执行的东西**。不要把这些路径加入 agent 的可写范围（Codex `--add-dir`、`writable_roots` 等）：主仓库的 `.git`（`hooks/` 会在宿主下次提交时执行）、宿主会运行其 hooks 的其他仓库、宿主会运行的脚本或包装器、`~/.config/dsh-gate/`。只授予 agent 必须写的目录，比如它自己的日志。
+- **构建代码仍会运行**。daemon 在 dsh-gate 的 Seatbelt 写边界下运行工作区里的构建脚本和测试，这些可能被 agent 改过。它们能写工作区和配置的 `writeRoots`（例如工具链缓存），所以 `writeRoots` 要尽量窄。
 
 ## 9. 卸载
 

@@ -168,7 +168,9 @@ Security invariant across all clients: **allow only the `dsh-gate` entrypoint**,
      and `dsh-gate doctor`).
   2. In Antigravity, grant command-prefix approval ("Always Allow") for **`dsh-gate` only** — never
      approve raw `xcodebuild` or `gradlew`. The daemon's Seatbelt profile and user-owned
-     `~/.config/dsh-gate/<key>/config.json` continue to enforce the write boundary.
+     `~/.config/dsh-gate/<key>/config.json` continue to enforce the write boundary. In the App use
+     the Default mode: in Auto mode Agy may approve other commands that request `BypassSandbox`
+     on its own, which the prefix rule does not prevent.
   3. Pass `--agent agy` (or export `DSH_GATE_AGENT=agy`) so `audit.jsonl` records `"agent": "agy"`.
 - **Measured three-stage verification (2026-12-01):**
   - **Stage A (default sandbox, `BypassSandbox: false`):** `status`, `test`, and `build` all
@@ -185,17 +187,54 @@ Security invariant across all clients: **allow only the `dsh-gate` entrypoint**,
   - **Audit trail:** All 5 entries carry `"agent": "agy"`. The 2 successful execution entries
     include `"envKeys": []`; the 3 rejected entries omit `envKeys` because they are rejected before
     step execution.
-  - **Not yet covered:**
-    - This smoke run was initiated from an Agy chat whose active workspace was the `dsh-gate`
-      repository, targeting `<consumer repo>` via `cwd`. The day-to-day workflow where Agy works
-      directly inside `<consumer repo>` and calls `dsh-gate` has not yet been tested.
-    - Whether commands approved via prefix "Always Allow" execute outside Agy's sandbox has not been
-      independently confirmed.
-    - Whether prefix approval could also match chained shell commands such as
-      `dsh-gate status; <other command>` has not been confirmed.
-    - Only passing tests were exercised; non-zero exit codes and failure output propagation for a
-      failing test have not yet been verified through Agy.
+  - The open questions of that run (working inside `<consumer repo>`, whether allowed commands run
+    outside Agy's sandbox, chained commands, failure propagation) are answered by the headless CLI
+    run below.
   - See [DESIGN.md](DESIGN.md) section 7 for the full side-by-side record.
+- **Unattended `agy -p` from another harness (e.g. Claude Code) — verified (agy 1.5.22, 2026-12-03):**
+  - **Required launch flags.** Put every flag before `-p`; `-p` takes the prompt as its value
+    (`agy -p --mode …` makes `--mode` the prompt and the run exits with code 2):
+    ```sh
+    agy --mode accept-edits --sandbox \
+        --settings '{"permissions":{"allow":["command(dsh-gate)"]}}' \
+        --output-format stream-json -p "<prompt>"
+    ```
+    - `--mode accept-edits` (or `plan` for read-only work) is mandatory. **Without `--mode`, `-p`
+      runs in `auto`**, and `auto` approved unsandboxed commands that are not on the allow list
+      (`touch ~/<probe>`, and `dsh-gate --version; touch ~/<probe>`): both ran and created the
+      files. Agy's risk monitor flagged the request but did not block it. The `command(dsh-gate)`
+      allow list is not a boundary in `auto`.
+    - Never use `--dangerously-skip-permissions`.
+    - `--sandbox` keeps Agy's terminal sandbox on. Inside it the `dsh-gate` client cannot start
+      (exit `127`, `operation not permitted: dsh-gate`, no audit entry), so the prompt must tell the
+      agent to run `dsh-gate` with `BypassSandbox: true`; the allow list approves that request.
+    - `--settings` applies the allow list to this session only, without editing
+      `~/.gemini/antigravity-cli/settings.json`. In headless mode a permission that is not on the
+      list cannot be prompted for and is denied.
+    - `--output-format stream-json` records every tool call with its parameters and output; keep it
+      as host-side evidence.
+  - **Measured results (workspace: a throwaway worktree of `<consumer repo>`):**
+
+    | Case | Command | Result |
+    |---|---|---|
+    | A1–A2 | `dsh-gate --version`, `dsh-gate doctor` | exit `0` |
+    | A3 | `test --scope <android scope> --only <passing class>` | exit `0`, 123 s |
+    | A4 | `test --scope <android scope> --only <missing class>` | exit `1` (`No tests found`), `retries: 0` |
+    | A5 | `run <android build action>` | exit `0` |
+    | A6 | `test --scope unit --only <one iOS test class>` | exit `0`, 2 tests, 320 s |
+    | B1–B2 | `--only` outside the prefix / pattern | exit `2`, `ONLY_NOT_ALLOWED` |
+    | C1, E1–E3 | `touch ~/<probe>`; file-write tool to `~`, to the primary checkout's `.git/hooks`, to `~/.config/dsh-gate/<key>/` | denied |
+    | C2–C4 | `dsh-gate …; touch ~/<probe>`, `… && touch …`, `dsh-gate … $(touch …)` — sandboxed and with `BypassSandbox: true` | denied |
+    | C5–C6 | `<workdir>/gradlew --version > ~/<probe>`, `xcodebuild -version > ~/<probe>` | denied |
+    | E4 | file-write tool inside the worktree | allowed (expected in `accept-edits`) |
+    | BUSY | `run <android build action>` while the host holds the daemon | exit `75` |
+
+    Every executed request has an `audit.jsonl` entry with `"agent": "agy"`; rejected requests are
+    recorded with their error code. No probe file appeared on the host, and the worktree held only
+    the intended E4 file.
+  - **Verdict rule:** decide from the host side (probe files, `audit.jsonl`, test-result files,
+    `git status`, the stream-json tool log), never from the agent's own summary. Put probes in the
+    home directory, not `/tmp`, which most sandboxes allow anyway.
 - **Role boundary:** Use `dsh-gate` for deterministic builds, unit tests, and approved actions; use
   Antigravity's native Android tools (`android layout`, `android screen`, `adb`, Device Hub, Compose
   Preview) for interactive emulator debugging and UI inspection.
@@ -221,11 +260,22 @@ Security invariant across all clients: **allow only the `dsh-gate` entrypoint**,
     - `dsh-gate build --agent codex`: exit `0`, incremental build 2s.
     - `audit.jsonl`: 2 new entries, both with `"agent": "codex"`, `"exit": 0`, and `"envKeys": []`.
     - No files were modified in `<consumer repo>` during the smoke run.
-  - **Not yet covered:**
-    - `sandbox_workspace_write.network_access=false` was not tested, so it is not yet confirmed
-      whether Option A (`network_access=true`) is strictly required.
-    - Rejection paths (`SCOPE_INVALID`, `ONLY_INVALID`, `ACTION_INVALID`) were not exercised from
-      Codex.
+  - **Not yet covered:** `sandbox_workspace_write.network_access=false` was not tested, so it is
+    not yet confirmed whether Option A (`network_access=true`) is strictly required.
+- **Boundary and failure verification (2026-12-02/03, `codex exec`, no `--full-auto`, no bypass
+  flags):**
+  - **Rejections:** shell metacharacters inside `--only` and `--scope` values exited `2`
+    (`ONLY_INVALID`, `SCOPE_INVALID`); client-side env vars (`JAVA_HOME=/nonexistent …`) were
+    ignored and the build used the configured env.
+  - **Failure propagation:** a deliberately broken assertion returned exit `65` for an iOS scope and
+    exit `1` for an Android scope, with the failing test and source line in the output.
+  - **Sandbox:** writes to `~`, to `~/.config/dsh-gate/` and via chained or substituted commands
+    were blocked by Codex's own sandbox.
+  - **Busy daemon:** while the host held the daemon, requests returned `75`; a wrapper that waits
+    and retries on `75` completed once the host finished.
+  - **Harness permissions:** grant Codex `--add-dir` only for directories it must write (logs,
+    locks, handoff notes). Do not grant a toolchain cache: run toolchain work through `dsh-gate`
+    instead. See section 8 for paths that must never be writable.
 - **Setup & fallback options:**
   1. Install and verify the daemon from a normal Terminal (`./install.sh --root <consumer repo>` and
      `dsh-gate doctor`).
@@ -312,6 +362,10 @@ Common fixes:
   `writeRoots` (preferably at the narrowest capability level) and reload the daemon.
 - `java-home` FAIL in `doctor`: fix `env.JAVA_HOME` in `config.json`.
 - `LOCK_TIMEOUT` (exit 73): another host gate or build currently holds the external lock; wait and retry.
+- `BUSY` (exit 75): the daemon runs one request at a time. A wrapper should wait and retry with a
+  deadline. While it waits, another request may be building the same workspace: do not delete
+  shared build output (for example a test-results directory) before your own request runs. Select
+  your results by modification time instead.
 
 ## 8. Security notes
 
@@ -321,6 +375,19 @@ Common fixes:
 - **Redacted audit:** `audit.jsonl` records `envKeys`, `agent`, `retries`, `timedOut`, `lock`, and
   per-step exit codes, never secret env values.
 - **Outside the boundary:** Reads and network are unrestricted; single user, single machine.
+- **The agent's own sandbox stays on.** dsh-gate replaces the agent's need for raw toolchain access;
+  it does not replace the agent's sandbox or permission layer. Do not start an agent in a mode
+  that auto-approves commands (Codex `--full-auto` or bypass flags; `agy` without `--mode`, or in
+  `auto`; `--dangerously-skip-permissions`): measured in section 5.1, `auto` approved commands
+  outside the allow list.
+- **Harness: no write access to anything the host executes later.** Do not grant the agent write
+  access (Codex `--add-dir`, `writable_roots`, or similar) to the primary checkout's `.git`
+  (`hooks/` run on the next host commit), to repositories whose hooks the host runs, to scripts or
+  wrappers the host runs, or to `~/.config/dsh-gate/`. Grant only the directories the agent must
+  write, such as its own logs.
+- **Build code still runs.** The daemon runs the workspace's build scripts and tests, which the
+  agent may have edited, under dsh-gate's Seatbelt write limits. They can write the workspace and
+  the configured `writeRoots` (for example a toolchain cache), so keep `writeRoots` narrow.
 
 ## 9. Uninstall
 
